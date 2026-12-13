@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -54,18 +55,30 @@ func main() {
 		fmt.Println(relayruntime.GenerateLabel())
 		return
 	}
+	if flags.dashboard {
+		os.Exit(runDashboard(flags.statusFile))
+	}
 
 	cfg, err := flags.engineConfig()
 	if err != nil {
 		slog.Error("invalid relay config", "error", err)
 		os.Exit(2)
 	}
+	// The status file writer needs the engine, and the engine's status
+	// callback wants the writer: the callback reads it from here once it runs.
+	var refreshStatus atomic.Pointer[func()]
+	reporter := &consoleReporter{}
 	eng := engine.New(cfg, engine.Events{
 		// Engine progress and xray's own output go to stderr alongside the
 		// structured log; the observer's per-connection lines stay on stdout,
 		// where cmd/relay has always printed them.
-		Log:      os.Stderr,
-		OnStatus: (&consoleReporter{}).observe,
+		Log: os.Stderr,
+		OnStatus: func(status engine.Status) {
+			reporter.observe(status)
+			if refresh := refreshStatus.Load(); refresh != nil {
+				(*refresh)()
+			}
+		},
 	})
 
 	if flags.printConfigOnly {
@@ -89,10 +102,24 @@ func main() {
 		slog.Error("invalid relay config", "error", err)
 		os.Exit(2)
 	}
+	statusDone, statusStopped := make(chan struct{}), make(chan struct{})
+	if flags.statusFile == "" {
+		close(statusStopped)
+	} else {
+		writer := newStatusWriter(flags.statusFile, reportedRelayVersion(), cfg, eng)
+		refresh := writer.refresh
+		refreshStatus.Store(&refresh)
+		go func() {
+			defer close(statusStopped)
+			writer.run(statusDone)
+		}()
+	}
 
 	<-ctx.Done()
 	stop()
 	eng.Stop()
+	close(statusDone)
+	<-statusStopped
 }
 
 // cliFlags is the relay's command-line surface. Deployment scripts under
@@ -141,6 +168,9 @@ type cliFlags struct {
 	credentialRotation bool
 	credentialEpoch    string
 	accessLeases       bool
+	usageStats         bool
+	statusFile         string
+	dashboard          bool
 }
 
 func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
@@ -184,6 +214,9 @@ func (f *cliFlags) register(fs *flag.FlagSet, identitySeed string) {
 	fs.BoolVar(&f.credentialRotation, "credential-rotation", !offEnv("OPENRUNG_CREDENTIAL_ROTATION"), "rotate the VLESS credential hourly in direct mode (derived from the identity seed, applied to the managed xray at runtime, announced to the broker on heartbeat); false keeps one static -client-id for the whole run, as does -skip-xray-run (an xray this relay does not run cannot be rotated). OPENRUNG_CREDENTIAL_ROTATION=off disables it")
 	fs.StringVar(&f.credentialEpoch, "credential-epoch", os.Getenv("OPENRUNG_CREDENTIAL_EPOCH"), "salt for the rotating-credential derivation; change it to invalidate every derived credential at once without changing the relay identity")
 	fs.BoolVar(&f.accessLeases, "access-leases", !offEnv("OPENRUNG_ACCESS_LEASES"), "install broker-issued per-client credentials (access leases) in direct mode: the relay declares the capability at registration and, when the broker confirms it, keeps its xray in sync with the broker's lease set and acknowledges each applied revision. Needs credential rotation (the managed xray); a broker without lease support leaves the relay serving the shared credential only. OPENRUNG_ACCESS_LEASES=off disables it")
+	fs.BoolVar(&f.usageStats, "usage-stats", !offEnv("OPENRUNG_USAGE_STATS"), "count the per-client credentials seen connected and the traffic carried, in memory, and report the totals to the broker on heartbeat for the operator's usage page (direct mode with the managed xray)")
+	fs.StringVar(&f.statusFile, "status-file", filepath.Join(os.TempDir(), "openrung-relay-status.json"), "file the running relay keeps its current status in (state, address, uptime, usage totals) for -dashboard to read; it never leaves the host. Empty writes none")
+	fs.BoolVar(&f.dashboard, "dashboard", false, "show the running relay's status from -status-file as a live terminal dashboard and exit when you quit it (the relay keeps running); without a terminal, print it once")
 }
 
 // engineConfig maps the parsed flags onto the engine. Everything it rejects is
@@ -255,6 +288,7 @@ func (f *cliFlags) engineConfig() (engine.Config, error) {
 		DisableCredentialRotation: !f.credentialRotation,
 		CredentialEpoch:           f.credentialEpoch,
 		DisableAccessLeases:       !f.accessLeases,
+		DisableUsageStats:         !f.usageStats,
 	}
 
 	// Two rules the engine deliberately does not apply, kept per-mode exactly

@@ -56,7 +56,6 @@ func TestApplyRelayLabelsCoversAllRelayViews(t *testing.T) {
 	ov := telemetryOverview{
 		TopRelays:    []relaySummary{{RelayID: "relay_a"}, {RelayID: "relay_x"}},
 		ActiveRelays: []countSummary{{Name: "relay_a", Count: 3}, {Name: "relay_x", Count: 1}},
-		SpeedTests:   []speedTestSummary{{RelayID: "relay_a"}},
 	}
 	applyRelayDisplays(&ov, map[string]relayDisplay{"relay_a": {Label: "proud-falcon", NodeClass: relay.NodeClassFoundation}})
 
@@ -68,9 +67,6 @@ func TestApplyRelayLabelsCoversAllRelayViews(t *testing.T) {
 	}
 	if ov.ActiveRelays[0].Name != "relay_a" {
 		t.Errorf("active_by_relay should keep the id in Name, got %q", ov.ActiveRelays[0].Name)
-	}
-	if ov.SpeedTests[0].Label != "proud-falcon" {
-		t.Errorf("speed_tests label = %q, want proud-falcon", ov.SpeedTests[0].Label)
 	}
 	if ov.ActiveRelays[1].Label != "" {
 		t.Errorf("unmatched relay should stay unlabeled, got %q", ov.ActiveRelays[1].Label)
@@ -162,6 +158,15 @@ func TestDashboardPagesShowBrokerVersion(t *testing.T) {
 	server.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/admin/dashboard/login", nil))
 	if !strings.Contains(login.Body.String(), "broker 1.2.3 0123456-dirty") {
 		t.Errorf("login page lacks the build identity")
+	}
+	// The sign-in page links the favicon, so it loads without a session.
+	if !strings.Contains(login.Body.String(), `href="/admin/dashboard/favicon.svg"`) {
+		t.Errorf("login page does not link the favicon")
+	}
+	icon := httptest.NewRecorder()
+	server.ServeHTTP(icon, httptest.NewRequest(http.MethodGet, "/admin/dashboard/favicon.svg", nil))
+	if icon.Code != http.StatusOK || icon.Header().Get("Content-Type") != "image/svg+xml" || !strings.HasPrefix(icon.Body.String(), "<svg") {
+		t.Errorf("favicon not served: %d %q", icon.Code, icon.Header().Get("Content-Type"))
 	}
 
 	unset := newDashboardServer("secret", newTelemetryReaderQuerier(store))
@@ -337,9 +342,6 @@ func TestBuildTelemetryOverview(t *testing.T) {
 	}
 	if len(overview.TopApps) != 1 || overview.TopApps[0].Name != "com.example.app" {
 		t.Fatalf("unexpected app ranking: %+v", overview.TopApps)
-	}
-	if len(overview.SpeedTests) != 1 || overview.SpeedTests[0].AverageMbps != 42.5 {
-		t.Fatalf("unexpected speed summary: %+v", overview.SpeedTests)
 	}
 	var firstSession, secondSession sessionSummary
 	for _, session := range overview.Recent {
@@ -571,7 +573,18 @@ func TestDashboardSessionsPagination(t *testing.T) {
 		t.Fatalf("offset past the end should clamp and return no sessions: %+v", beyond)
 	}
 
-	for _, query := range []string{"window=30d", "offset=-1", "limit=0", "limit=101", "offset=abc"} {
+	_, sorted := fetch("window=24h&sort=session&order=asc&limit=2")
+	if sorted.Sort != "session" || sorted.Order != "asc" || len(sorted.Sessions) != 2 || sorted.Sessions[0].SessionID != "session-mid" || sorted.Sessions[1].SessionID != "session-new" {
+		t.Fatalf("unexpected sorted page: %+v", sorted)
+	}
+	if _, descending := fetch("window=24h&sort=session"); descending.Order != "desc" || descending.Sessions[0].SessionID != "session-old" {
+		t.Fatalf("a sort without an order should descend: %+v", descending)
+	}
+	if first.Sort != "" || first.Order != "" {
+		t.Fatalf("the default order should echo no sort: %+v", first)
+	}
+
+	for _, query := range []string{"window=30d", "offset=-1", "limit=0", "limit=101", "offset=abc", "sort=nope", "sort=session&order=up", "order=asc"} {
 		if response, _ := fetch(query); response.Code != http.StatusBadRequest {
 			t.Fatalf("expected 400 for %q, got %d", query, response.Code)
 		}
@@ -740,7 +753,6 @@ func TestApplyRelayDisplaysCoversNodeClassEverywhere(t *testing.T) {
 	ov := telemetryOverview{
 		TopRelays:    []relaySummary{{RelayID: "relay_f"}, {RelayID: "relay_v"}, {RelayID: "relay_none"}},
 		ActiveRelays: []countSummary{{Name: "relay_f", Count: 3}, {Name: "relay_v", Count: 1}},
-		SpeedTests:   []speedTestSummary{{RelayID: "relay_f"}, {RelayID: "relay_v"}},
 		// Non-relay rankings share countSummary and must stay class-free.
 		TopCities: []countSummary{{Name: "Tokyo", Count: 5}},
 		TopISPs:   []countSummary{{Name: "ExampleNet", Count: 2}},
@@ -757,9 +769,6 @@ func TestApplyRelayDisplaysCoversNodeClassEverywhere(t *testing.T) {
 	}
 	if ov.ActiveRelays[0].NodeClass != relay.NodeClassFoundation || ov.ActiveRelays[1].NodeClass != relay.NodeClassVolunteer {
 		t.Errorf("active_by_relay node_class = %q/%q, want foundation/volunteer", ov.ActiveRelays[0].NodeClass, ov.ActiveRelays[1].NodeClass)
-	}
-	if ov.SpeedTests[0].NodeClass != relay.NodeClassFoundation || ov.SpeedTests[1].NodeClass != relay.NodeClassVolunteer {
-		t.Errorf("speed_tests node_class = %q/%q, want foundation/volunteer", ov.SpeedTests[0].NodeClass, ov.SpeedTests[1].NodeClass)
 	}
 	// An unlabeled relay keeps the ID as its name but still shows the class.
 	if ov.TopRelays[2].Label != "" || ov.TopRelays[2].NodeClass != relay.NodeClassFoundation {
@@ -830,9 +839,6 @@ func TestRecordedRelayClassSurvivesMissingActiveDescriptor(t *testing.T) {
 	if len(ov.ActiveRelays) != 1 || ov.ActiveRelays[0].NodeClass != relay.NodeClassFoundation {
 		t.Fatalf("active relay lost recorded class: %+v", ov.ActiveRelays)
 	}
-	if len(ov.SpeedTests) != 1 || ov.SpeedTests[0].NodeClass != relay.NodeClassFoundation {
-		t.Fatalf("speed test lost recorded class: %+v", ov.SpeedTests)
-	}
 	if len(ov.Recent) != 1 || ov.Recent[0].RelayNodeClass != relay.NodeClassFoundation {
 		t.Fatalf("session lost recorded class: %+v", ov.Recent)
 	}
@@ -884,5 +890,47 @@ func TestRelayDisplayResolverCarriesLabelAndClass(t *testing.T) {
 	}
 	if got := displays[volDesc.ID]; got.Label != "" || got.NodeClass != relay.NodeClassVolunteer {
 		t.Errorf("unlabeled volunteer display = %+v, want empty label/volunteer class", got)
+	}
+}
+
+// A column sort puts sessions without a value last in either direction and
+// keeps the default order among ties; every key has a Postgres definition.
+func TestSortSessions(t *testing.T) {
+	at := func(minutes int) time.Time { return time.Date(2026, 6, 24, 12, minutes, 0, 0, time.UTC) }
+	sessions := []sessionSummary{ // default order: newest last-seen first
+		{SessionID: "a", LastSeenAt: at(4), DurationMS: 50, City: "Lyon", Country: "France", Status: "succeeded"},
+		{SessionID: "b", LastSeenAt: at(3), Status: "failed"},
+		{SessionID: "c", LastSeenAt: at(2), DurationMS: 900, Country: "Chile", Status: "succeeded", Active: true},
+		{SessionID: "d", LastSeenAt: at(1), DurationMS: 50, City: "Lyon", Country: "France", Status: "succeeded"},
+	}
+	for name, want := range map[string]string{
+		"duration asc":  "adcb",
+		"duration desc": "cadb",
+		"location asc":  "cadb",
+		"location desc": "adcb",
+		"session desc":  "dcba",
+		// The status column sorts by its badge: active, ended, failed.
+		"status asc":  "cadb",
+		"status desc": "badc",
+		" asc":        "abcd",
+	} {
+		key, direction, _ := strings.Cut(name, " ")
+		sorted := append([]sessionSummary{}, sessions...)
+		sortSessions(sorted, sessionSort{Key: key, Desc: direction == "desc"})
+		var got string
+		for _, session := range sorted {
+			got += session.SessionID
+		}
+		if got != want {
+			t.Errorf("%s: order %s, want %s", name, got, want)
+		}
+	}
+	for key := range sessionSortKeys {
+		if _, ok := sessionSortSQL[key]; !ok || !strings.Contains(sessionSortNames, key) {
+			t.Errorf("sort key %q lacks a Postgres definition or its name in the error message", key)
+		}
+	}
+	if len(sessionSortSQL) != len(sessionSortKeys) {
+		t.Errorf("sessionSortSQL has %d keys, sessionSortKeys %d", len(sessionSortSQL), len(sessionSortKeys))
 	}
 }

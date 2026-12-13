@@ -103,6 +103,13 @@ type Config struct {
 	// the defaults.
 	WSSTicketTTL        time.Duration
 	WSSTicketMaxStreams int
+	// RelayUsagePageURL is the public base URL of the relay usage page
+	// (OPENRUNG_RELAY_USAGE_PAGE_URL), e.g. "https://broker.example.org". When
+	// set, a registration that proved a stable identity is handed a private
+	// link under it, and the broker serves the page at GET /relay/{ref} from
+	// the usage reports relays send on their heartbeats, held in memory only.
+	// Empty leaves the route unregistered and hands out no link.
+	RelayUsagePageURL string
 	// RateLimits overrides the per-client budgets of the public endpoints
 	// (OPENRUNG_RATE_LIMIT_*); zero fields apply the defaults.
 	RateLimits RateLimits
@@ -163,14 +170,14 @@ func NewServer(store RelayStore, cfg Config) http.Handler {
 	rateLimits := cfg.RateLimits.withDefaults()
 	relayListLimiter := rateLimits.RelayList.limiter()
 	telemetryLimiter := rateLimits.Telemetry.limiter()
-	speedTestLimiter := rateLimits.SpeedTest.limiter()
 	relayRegistrationLimiter := rateLimits.RelayRegistration.limiter()
 	wssTicketLimiter := rateLimits.WSSTicket.limiter()
 	relayLedger := newRelayIDLedger(relayLedgerTTL, relayLedgerMaxEntries)
 	seedRelayLedger(relayLedger, store)
 	newIDCap := newNewRelayCap(cfg.MaxNewRelayIDsPerIPPerDay, newRelayCapWindow, cfg.RegistrationCapExemptCIDRs)
-	registerRelay := rateLimited(relayRegistrationLimiter, clientIP, 10, registerHandler(store, cfg, clientIP, relayLedger, newIDCap))
-	heartbeatRelay := rateLimited(relayRegistrationLimiter, clientIP, 10, heartbeatHandler(store, cfg, relayLedger))
+	usagePages := newRelayUsagePages(cfg.RelayUsagePageURL, cfg.SigningSeed, store)
+	registerRelay := rateLimited(relayRegistrationLimiter, clientIP, 10, registerHandler(store, cfg, clientIP, relayLedger, newIDCap, usagePages))
+	heartbeatRelay := rateLimited(relayRegistrationLimiter, clientIP, 10, heartbeatHandler(store, cfg, relayLedger, usagePages))
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -190,6 +197,10 @@ func NewServer(store RelayStore, cfg Config) http.Handler {
 		}
 		writeJSON(w, http.StatusOK, response)
 	})
+	if usagePages != nil {
+		usagePageLimiter := newIPRateLimiter(relayUsageRatePerSecond, relayUsageBurst, rateLimiterMaxTrackedIPs)
+		mux.HandleFunc("GET "+relayUsagePagePath+"{ref}", rateLimited(usagePageLimiter, clientIP, relayUsageRetryAfterFloor, usagePages.handler()))
+	}
 	mux.HandleFunc("POST /api/v1/relays/register", registerRelay)
 	mux.HandleFunc("POST /api/v1/relays/", heartbeatRelay)
 	// Relay lease synchronisation authenticates with the registration's lease
@@ -252,7 +263,6 @@ func NewServer(store RelayStore, cfg Config) http.Handler {
 		mux.HandleFunc("POST /api/v1/users/auth", rateLimited(userAuthLimiter, clientIP, 10, users.authHandler()))
 	}
 	mux.HandleFunc("POST /api/v1/telemetry/events", rateLimited(telemetryLimiter, clientIP, 10, telemetryHandler(cfg.TelemetrySink, store, clientIP, relayLedger)))
-	mux.HandleFunc("GET /api/v1/speed-test", rateLimited(speedTestLimiter, clientIP, 30, speedTestHandler(speedTestMaxConcurrent)))
 	querier := cfg.TelemetryQuerier
 	if querier == nil && cfg.TelemetryReader != nil {
 		querier = newTelemetryReaderQuerier(cfg.TelemetryReader)
@@ -278,7 +288,7 @@ func NewServer(store RelayStore, cfg Config) http.Handler {
 	return mux
 }
 
-func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, ledger *relayIDLedger, newIDCap *newRelayCap) http.HandlerFunc {
+func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, ledger *relayIDLedger, newIDCap *newRelayCap, usagePages *relayUsagePages) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Stable registrations return a bearer-like lease token. Keep it out of
 		// browser, intermediary, and edge caches on success and every error path.
@@ -431,11 +441,16 @@ func registerHandler(store RelayStore, cfg Config, clientIP *clientIPResolver, l
 		}
 		slog.Info("relay registered", "relay_id", desc.ID, "node_class", desc.NodeClass, "public", desc.PublicHost, "port", desc.PublicPort, "city", desc.City, "country", desc.Country, "max_sessions", desc.MaxSessions, "version", desc.RelayVersion, "reachable", reachabilityLogValue(desc))
 
+		// Only a registration that proved a stable identity gets the usage
+		// page link: its relay ID is one nobody else can register under.
+		if usagePages != nil && desc.IdentityPublicKey != "" {
+			desc.DashboardURL = usagePages.link(desc.ID)
+		}
 		writeJSON(w, http.StatusCreated, relay.RegisterResponse{Descriptor: desc})
 	}
 }
 
-func heartbeatHandler(store RelayStore, cfg Config, ledger *relayIDLedger) http.HandlerFunc {
+func heartbeatHandler(store RelayStore, cfg Config, ledger *relayIDLedger, usagePages *relayUsagePages) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// A registration credential may heartbeat a relay at or below its
 		// authorized node class, so foundation relays can present the foundation
@@ -493,6 +508,11 @@ func heartbeatHandler(store RelayStore, cfg Config, ledger *relayIDLedger) http.
 		// heartbeats must keep its post-expiry telemetry coverage no matter how
 		// long ago it last registered.
 		ledger.remember(id, desc.NodeClass, now)
+		// The store validated the lease token only for an identity-bearing
+		// row, so only such a heartbeat may speak for the relay's usage.
+		if usagePages != nil && heartbeat.Usage != nil && desc.IdentityPublicKey != "" {
+			usagePages.record(desc, *heartbeat.Usage, now)
+		}
 
 		// Backfill relays whose registration-time lookup failed (or that
 		// registered before the broker resolved locations at all).
@@ -510,19 +530,26 @@ func heartbeatHandler(store RelayStore, cfg Config, ledger *relayIDLedger) http.
 	}
 }
 
-// resolveRelayGeo best-effort resolves and persists the location of a relay's
-// public endpoint. It only performs a lookup when the descriptor has no geo
-// yet, and never fails the surrounding request: on lookup or store errors the
-// descriptor simply keeps its empty geo until a later attempt succeeds. The
-// resolver caches failures, so heartbeat-driven retries stay rate-limited.
+// resolveRelayGeo best-effort resolves and persists the location and network
+// of a relay's public endpoint. It only performs a lookup while the descriptor
+// lacks either, and never fails the surrounding request: on lookup or store
+// errors the descriptor simply keeps what it has until a later attempt
+// succeeds. The resolver caches results and failures, so heartbeat-driven
+// retries stay rate-limited.
 func resolveRelayGeo(ctx context.Context, store RelayStore, resolver GeoIPResolver, desc *relay.Descriptor) {
-	if resolver == nil || desc.GeoLocation != (relay.GeoLocation{}) {
+	current := relayGeoOf(*desc)
+	if resolver == nil || (current.GeoLocation != (relay.GeoLocation{}) && current.Network != "") {
 		return
 	}
 	host := geoLookupHost(desc)
 	geo, err := resolver.Lookup(ctx, host)
 	if err != nil {
 		slog.Warn("could not resolve relay location", "relay_id", desc.ID, "host", host, "error", err)
+		return
+	}
+	if geo == current {
+		// The endpoint reports nothing the descriptor lacks (it names no
+		// network): skip the write this heartbeat would otherwise repeat.
 		return
 	}
 	if err := store.UpdateGeo(desc.ID, desc.LeaseToken, geo); err != nil {
@@ -534,8 +561,8 @@ func resolveRelayGeo(ctx context.Context, store RelayStore, resolver GeoIPResolv
 		slog.Warn("could not store relay location", "relay_id", desc.ID, "error", err)
 		return
 	}
-	desc.GeoLocation = geo
-	slog.Info("relay location resolved", "relay_id", desc.ID, "city", geo.City, "country", geo.Country)
+	desc.GeoLocation, desc.ExitNetwork = geo.GeoLocation, geo.Network
+	slog.Info("relay location resolved", "relay_id", desc.ID, "city", geo.City, "country", geo.Country, "network", geo.Network)
 }
 
 // geoLookupHost picks the address whose location clients care about: the

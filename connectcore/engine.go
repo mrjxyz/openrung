@@ -79,6 +79,16 @@ type State struct {
 // os.UserConfigDir()/openrung/client-id with correct per-OS paths.
 var clientID = clienttelemetry.ClientID
 
+// installClientID is the identifier of this installation on broker requests
+// and telemetry for a non-mobile host: the one kept in ClientIDDirectory when
+// the host set it, else the one under the user configuration directory.
+func (s *Engine) installClientID() (string, error) {
+	if s.ClientIDDirectory != "" {
+		return clienttelemetry.ClientIDIn(s.ClientIDDirectory)
+	}
+	return clientID()
+}
+
 // defaultGeoLookup resolves the client's public-IP geo for telemetry
 // (ipwho.is, best-effort). Tests stub the per-engine lookupGeo seam instead:
 // a mutable package global cannot be swapped and restored safely around a
@@ -91,6 +101,17 @@ var defaultGeoLookup = clienttelemetry.LookupGeoAttributes
 // instead rides every telemetry event as a "platform" attribute (see
 // newManager), which the broker stores as an ordinary free-form attribute.
 const PlatformCLI = brokerapi.Platform("cli")
+
+// PlatformSDKAndroid and PlatformSDKIOS identify an engine embedded in another
+// application, as opposed to the OpenRung apps. Like PlatformCLI they carry no
+// platform header and ride telemetry as the "platform" attribute. They are
+// deliberately not brokerapi's PlatformAndroid and PlatformIOS: those select
+// the headers that describe the OpenRung mobile apps, and the mobile host
+// contract (MobileHost) accepts only them.
+const (
+	PlatformSDKAndroid = brokerapi.Platform("sdk-android")
+	PlatformSDKIOS     = brokerapi.Platform("sdk-ios")
+)
 
 // coreState is the mutable slice of State the engine owns directly.
 type coreState struct {
@@ -212,6 +233,11 @@ type candidateResult struct {
 	stopGrace  time.Duration
 	torndown   bool
 	punch      *PunchPath // live punched path, nil when using the hub
+
+	// dialer is the run's own way into the tunnel, set only for the runs of a
+	// SpecRuntime (see tunnelspec.go). When set, nothing listens on proxyPort:
+	// readiness, the start-up probe and the health loop go through it.
+	dialer TunnelDialer
 
 	// fakeIPCache is the fake-IP cache the live run opened ("" when none),
 	// and fakeIPBlock the block it answers from; teardown records a clean
@@ -448,18 +474,46 @@ type Engine struct {
 	// TunnelRuntime executes the tunnel core for each connect-ladder
 	// candidate (ADR-003 A1). Nil selects the subprocess default, shaped by
 	// SingBoxPath and SingBoxStopsOnStdinClose; the mobile binding injects
-	// its in-process libbox runtime here.
+	// its in-process libbox runtime here. A runtime that also implements
+	// SpecRuntime runs a core other than sing-box: it is handed a TunnelSpec
+	// instead of a sing-box config, and the host carries traffic through
+	// DialTunnel (see tunnelspec.go).
 	TunnelRuntime TunnelRuntime
 
 	// TelemetryOutboxDirectory, when set, gives the engine's telemetry the
 	// durable on-disk outbox (clienttelemetry.Outbox, ADR-003 A3): events a
 	// session could not flush — a killed process, an expired Shutdown budget
 	// — are uploaded by the next session instead of dying with the process.
-	// The mobile hosts set it (Android files dir, the iOS App Group
-	// container); desktop and the TUI may leave it empty and keep the
-	// in-memory queue their single foreground sessions have always had.
+	// The engine creates the directory when it first opens the outbox, and
+	// owns the outbox it opened: it holds the outbox's file lock from the
+	// first session that records an event until Stop, so the next engine on
+	// the same directory, in this process or a later one, finds the queue.
+	// A host that ends an engine without Stop keeps the lock until the
+	// process exits. Hosts that leave this empty (desktop, the TUI) keep the
+	// in-memory queue their single foreground sessions have always had; a
+	// mobile host lends its own outbox instead (MobileHost.Outbox).
 	// Assign before Start or the first Connect.
 	TelemetryOutboxDirectory string
+
+	// ClientIDDirectory, when set, is where the engine keeps the
+	// installation's client ID (the file client-id, created on first use), in
+	// place of os.UserConfigDir()/openrung. A host sets it when its process
+	// has no user configuration directory, or when it runs inside another
+	// application and keeps its files in a directory of its own; without it
+	// such a host reports a new ID in every process. A mobile host supplies
+	// the ID itself (MobileHost.InstallID) and must leave this empty. Assign
+	// before Start or the first Connect.
+	ClientIDDirectory string
+
+	// TelemetryDisabled turns the engine's telemetry off. No telemetry
+	// session is begun, so no event is recorded, queued or uploaded and no
+	// heartbeat is sent; the outbox in TelemetryOutboxDirectory is not
+	// opened and its directory is not created; the public-address lookup that labels events with a location
+	// is not made; a connect reads or creates no client ID; and discovery
+	// and WSS ticket requests carry no client or session identifier.
+	// Connecting, failover and per-user access are unaffected. Assign before
+	// Start or the first Connect.
+	TelemetryDisabled bool
 
 	// SocketProtector keeps the engine's own physical-network sockets out of
 	// the host's device-wide tunnel capture (ADR-003 A2): the Android adapter
@@ -478,12 +532,13 @@ type Engine struct {
 	// sockets.go), rebuilt when the protector changes.
 	protectedHTTP protectedHTTPClients
 
-	// outboxOnce lazily opens the one shared persistent outbox (nil when
-	// TelemetryOutboxDirectory is unset or the open failed); every session's
-	// manager attaches to it, so the cross-process file lock is taken once
-	// for the engine's lifetime.
-	outboxOnce sync.Once
-	outbox     *clienttelemetry.Outbox
+	// outbox is the persistent outbox this engine opened (nil when
+	// TelemetryOutboxDirectory is unset, before the first session, after
+	// Stop, or when the open failed). Every session's manager attaches to
+	// it, so the cross-process file lock is taken once and held until Stop
+	// releases it. outboxMu guards the field.
+	outboxMu sync.Mutex
+	outbox   *clienttelemetry.Outbox
 
 	// connectMu serializes the Connect/Disconnect mutation surface. Hosts may
 	// dispatch every call on its own goroutine (the desktop webview bridge
@@ -555,6 +610,8 @@ type Engine struct {
 	// the exported TunnelRuntime seam).
 	probeTunnel          func(ctx context.Context, proxyPort int) (int64, error)
 	healthProbe          func(ctx context.Context, proxyPort int) error
+	probeDialer          func(ctx context.Context, dialer TunnelDialer) (int64, error)
+	healthDialer         func(ctx context.Context, dialer TunnelDialer) error
 	dialRelay            func(ctx context.Context, host string, port int) (int64, error)
 	ipv6Probe            func() ipv6State
 	fetchRelays          func(ctx context.Context, brokerURL string, limit int, clientID, sessionID string) (discovery.Fetch, error)
@@ -616,6 +673,23 @@ func (s *Engine) healthProber() func(context.Context, int) error {
 		return healthSweepViaTUN
 	}
 	return healthSweepViaProxy
+}
+
+// dialerProber and dialerHealthProber are tunnelProber and healthProber for a
+// run that exposes a TunnelDialer: the same requests, sent through the dialer
+// instead of a loopback proxy port.
+func (s *Engine) dialerProber() func(context.Context, TunnelDialer) (int64, error) {
+	if s.probeDialer != nil {
+		return s.probeDialer
+	}
+	return verifyInternetViaDialer
+}
+
+func (s *Engine) dialerHealthProber() func(context.Context, TunnelDialer) error {
+	if s.healthDialer != nil {
+		return s.healthDialer
+	}
+	return healthSweepViaDialer
 }
 
 // geoResolver resolves the lookupGeo seam (named apart from the geoLookup
@@ -726,11 +800,19 @@ func (s *Engine) restoreLeftoverSnapshot() bool {
 
 // Stop tears down any live tunnel so the OS proxy is restored on quit. It is
 // Shutdown with the engine's default flush budget, its outcome dropped — a
-// desktop quit has no one left to tell. Held under connectMu like
-// Connect/Disconnect so a connect racing app-quit can't slip a new connection
-// in behind the teardown.
+// desktop quit has no one left to tell — followed by the release of the
+// telemetry outbox this engine opened in TelemetryOutboxDirectory, so that
+// another engine on the same directory can take the queue over without
+// waiting for this process to exit. Events that did not flush stay in the
+// file. An engine connected again after Stop opens the outbox again. Held
+// under connectMu like Connect/Disconnect so a connect racing app-quit can't
+// slip a new connection in behind the teardown, or open the outbox between
+// the teardown and the release.
 func (s *Engine) Stop() {
-	_ = s.Shutdown(0)
+	s.connectMu.Lock()
+	defer s.connectMu.Unlock()
+	_ = s.shutdownLocked(0)
+	s.releaseTelemetryOutbox()
 }
 
 // Prepare mirrors the mobile bridge's OS-consent step: proxy mode needs no OS
@@ -813,7 +895,7 @@ type ConnectionInfo struct {
 	Relay     brokerapi.RelayDescriptor
 	Transport string // brokerapi.TransportDirect, "punch", or "wss"
 	FrontID   string // set only on the relay-local WSS fallback path
-	ProxyPort int    // 0 in TUN mode, which binds no local inbound
+	ProxyPort int    // 0 in TUN mode and with a SpecRuntime, which bind no local inbound
 }
 
 // ActiveConnectionInfo returns the promoted candidate's path details, or false
@@ -850,10 +932,32 @@ const tunnelReadyPollInterval = 25 * time.Millisecond
 // the real start-to-ready duration for tunnel_start_ms. On the ready path it
 // does NOT consume runDone, so the supervisor still owns the live run's exit
 // report.
+//
+// A run that exposes a TunnelDialer has no listener to wait for: it is ready
+// once it has started, and only an exit already reported decides it here.
+// Whether it carries traffic is the start-up probe's question.
 func (s *Engine) awaitTunnelReady(ctx context.Context, res *candidateResult, port int) (int64, error) {
 	started := time.Now()
 	if res.mobileRun != nil {
 		return s.awaitMobileReady(ctx, res)
+	}
+	if res.dialer != nil {
+		select {
+		case runErr := <-res.runDone:
+			if runErr == nil {
+				runErr = errors.New("tunnel core exited")
+			}
+			return 0, runErr
+		case transportErr := <-res.transportErr:
+			if transportErr == nil {
+				transportErr = errors.New("WSS access transport stopped")
+			}
+			return 0, transportErr
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		default:
+			return time.Since(started).Milliseconds(), nil
+		}
 	}
 	deadline := started.Add(s.readyLimit())
 	ticker := time.NewTicker(tunnelReadyPollInterval)
@@ -938,6 +1042,9 @@ func (s *Engine) connectFlow(ctx context.Context, conn *connection, brokerURL st
 	if err := s.validateMobile(); err != nil {
 		return "mobile_config", err
 	}
+	if err := s.validateTunnelRuntime(); err != nil {
+		return "tunnel_runtime", err
+	}
 	if ok, err := s.prepare(ctx); err != nil {
 		return "elevation", err
 	} else if !ok {
@@ -966,11 +1073,11 @@ func (s *Engine) connectFlow(ctx context.Context, conn *connection, brokerURL st
 		s.setStatus(StatusConnecting, keepLabel, clearError)
 	}
 
-	// TUN mode binds no local port, so it neither resolves nor reserves the
-	// stable endpoint; port stays 0 and every downstream user of it is
-	// mode-aware.
+	// TUN mode binds no local port, and neither does a SpecRuntime, so they
+	// neither resolve nor reserve the stable endpoint; port stays 0 and every
+	// downstream user of it is mode-aware.
 	port := 0
-	if !s.tunMode() {
+	if s.reservesProxyPort() {
 		resolved, err := s.LocalProxyPort()
 		if err != nil {
 			return "proxy_port", err
@@ -1010,7 +1117,7 @@ func (s *Engine) connectFlow(ctx context.Context, conn *connection, brokerURL st
 	if err := ctx.Err(); err != nil {
 		return "", nil
 	}
-	if !s.tunMode() {
+	if s.reservesProxyPort() {
 		if err := EnsureProxyPortAvailable(port); err != nil {
 			return "proxy_port", err
 		}
@@ -1402,7 +1509,13 @@ func (s *Engine) startCandidate(res *candidateResult, configInput client.SingBox
 // that fails the run resolves through the tunnel while retaining ownership. On
 // failure the error is staged, the run (if any) is left in res for the
 // caller to stop, and the candidate is not torn down.
+//
+// A SpecRuntime takes the candidate as a TunnelSpec instead (launchSpecTunnel):
+// no sing-box config is built for it.
 func (s *Engine) launchTunnel(res *candidateResult, configInput client.SingBoxConfigInput) (int64, error) {
+	if rt := s.specRuntime(); rt != nil {
+		return s.launchSpecTunnel(res, rt, tunnelSpecFor(configInput))
+	}
 	if configInput.Mode == client.ModeTUN && configInput.FakeIPCachePath != "" && res.fakeIPLock == nil {
 		lock, err := acquireFakeIPLock(configInput.FakeIPCachePath)
 		if err != nil {
@@ -1480,9 +1593,12 @@ func (s *Engine) probeCandidate(res *candidateResult) (int64, error) {
 	go func() {
 		var ms int64
 		var err error
-		if res.mobileRun != nil {
+		switch {
+		case res.mobileRun != nil:
 			ms, err = s.verifyMobilePath(res.ctx, res, VerificationStartup)
-		} else {
+		case res.dialer != nil:
+			ms, err = s.dialerProber()(res.ctx, res.dialer)
+		default:
 			ms, err = s.tunnelProber()(res.ctx, res.proxyPort)
 		}
 		probeCh <- probeResult{ms: ms, err: err}
@@ -1491,7 +1607,11 @@ func (s *Engine) probeCandidate(res *candidateResult) (int64, error) {
 	case result := <-probeCh:
 		// A local stop already observed when verification finishes beats a
 		// remote-looking result (shipping TunnelStartupGuard tie semantics).
-		if res.mobileRun != nil {
+		// The same holds for a core reached through its dialer: its dials
+		// fail the moment it exits, so the probe's failure and the exit
+		// report can arrive together, and the exit must not be recorded
+		// against the relay or unlock its WSS fronts.
+		if res.mobileRun != nil || res.dialer != nil {
 			if err := res.ctx.Err(); err != nil {
 				return 0, err
 			}
@@ -1499,6 +1619,9 @@ func (s *Engine) probeCandidate(res *candidateResult) (int64, error) {
 			case err := <-res.runDone:
 				if err == nil {
 					err = errors.New("engine stopped during verification")
+					if res.dialer != nil {
+						err = errors.New("tunnel core exited during internet verification")
+					}
 				}
 				return 0, markLocalCandidateError("tunnel_probe_process", err)
 			default:
@@ -1508,6 +1631,9 @@ func (s *Engine) probeCandidate(res *candidateResult) (int64, error) {
 	case runErr := <-res.runDone:
 		if runErr == nil {
 			runErr = errors.New("sing-box exited during internet verification")
+			if res.dialer != nil {
+				runErr = errors.New("tunnel core exited during internet verification")
+			}
 		}
 		return 0, markLocalCandidateError("tunnel_probe_process", runErr)
 	case transportErr := <-res.transportErr:
@@ -1653,6 +1779,12 @@ func (s *Engine) applyProxy(conn *connection, port int) {
 		// leave a snapshot to restore for a change never made.
 		s.appendLog("routing all device traffic through the tunnel interface")
 		s.applyTunnelDNS(conn)
+		return
+	}
+	if s.specRuntime() != nil {
+		// Nothing listens for this tunnel, so there is no endpoint to point
+		// the OS proxy at or to advertise: the host dials through the engine.
+		s.appendLog("tunnel ready; the host reaches it through the engine, with no local proxy port")
 		return
 	}
 	if s.OSProxy == nil || !s.OSProxy.Supported() {

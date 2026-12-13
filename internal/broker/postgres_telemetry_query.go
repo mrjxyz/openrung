@@ -99,9 +99,7 @@ events AS (
 		NULLIF(e.payload->'attributes'->>'client_ip', '') AS reported_client_ip,
 		(e.payload->'measurements'->>'session_duration_ms')::bigint AS session_duration_ms,
 		(e.payload->'measurements'->>'bytes_sent')::bigint AS bytes_sent,
-		(e.payload->'measurements'->>'bytes_received')::bigint AS bytes_received,
-		(e.payload->'measurements'->>'download_mbps_milli')::bigint AS download_mbps_milli,
-		(e.payload->'measurements'->>'time_to_first_byte_ms')::bigint AS ttfb_ms
+		(e.payload->'measurements'->>'bytes_received')::bigint AS bytes_received
 	` + from + `
 )`
 }
@@ -289,7 +287,6 @@ const (
 //	relay_source k1 = relay_source               n = connection_succeeded events carrying it
 //	relay_ok    k1 = relay_id                    n = connection_succeeded + relay_failover
 //	relay_fail  k1 = relay_id, k2 = reason label n = relay_attempt_failed
-//	speed       k1 = relay_id                    n = tests, s1 = Σ download_mbps_milli, s2 = Σ ttfb_ms
 //	relay_seen  k1 = relay_id                    n = relay-bearing events, last_at = latest
 //	                                             received_at, v = latest non-empty node class,
 //	                                             v_at / v_occurred_at = (received_at, occurred_at)
@@ -321,10 +318,6 @@ event_counts AS (
 	UNION ALL
 	SELECT ` + telemetryOccurredHour + `, 'relay_fail', relay_id, ` + telemetryFailureReasonLabel + `, COUNT(*), 0, 0, NULL, NULL, NULL, NULL
 	FROM events WHERE event = 'relay_attempt_failed' AND relay_id <> '' GROUP BY 1, 3, 4
-	UNION ALL
-	SELECT ` + telemetryOccurredHour + `, 'speed', relay_id, '', COUNT(*),
-		SUM(COALESCE(download_mbps_milli, 0))::bigint, SUM(COALESCE(ttfb_ms, 0))::bigint, NULL, NULL, NULL, NULL
-	FROM events WHERE event = 'speed_test_completed' AND relay_id <> '' GROUP BY 1, 3
 	UNION ALL
 	SELECT ` + telemetryOccurredHour + `, 'relay_seen', relay_id, '', COUNT(*), 0, 0, MAX(received_at),
 		(array_agg(relay_node_class ORDER BY received_at DESC, occurred_at DESC) FILTER (WHERE relay_node_class <> ''))[1],
@@ -377,7 +370,7 @@ const telemetrySessionISPLabel = `
 
 // telemetryOverviewBody collapses the WHOLE overview — headline totals, every
 // session-grain and event-grain count panel, trend, relay failure reasons,
-// retained relay classes, and speed tests — into a single statement over the
+// and retained relay classes — into a single statement over the
 // `sessions` and `event_counts` CTEs, whichever preamble produced them. Rows
 // are discriminated by `kind` and share a generic column shape so
 // heterogeneous panels can travel together:
@@ -385,12 +378,12 @@ const telemetrySessionISPLabel = `
 //	kind  the panel this row feeds
 //	k1    first text key    — count name / relay_id; NULL for trend
 //	k2    second text key   — relay failure reason / retained class; NULL otherwise
-//	v1    first value       — count, tests, or (for trend) the hour as epoch
+//	v1    first value       — count, or (for trend) the hour as epoch
 //	                          seconds in a bigint
-//	v2..v4  extra values    — trend success/failure counts, speed-test sums
+//	v2..v4  extra values    — trend success/failure counts
 //
 // The Go dispatcher feeds each kind through the same helpers the in-memory path
-// uses (trend bucket filling, sortedCounts, topRelaySummaries, sortSpeedTests)
+// uses (trend bucket filling, sortedCounts, topRelaySummaries)
 // so ranking and tiebreaks stay byte-identical.
 const telemetryOverviewBody = `
 -- totals: one row per headline metric. clients counts every distinct client
@@ -491,12 +484,7 @@ UNION ALL
 SELECT 'relay_classes', k1,
 	(array_agg(v ORDER BY v_at DESC, v_occurred_at DESC) FILTER (WHERE v IS NOT NULL))[1],
 	NULL, NULL, NULL, NULL
-FROM event_counts WHERE kind = 'relay_seen' GROUP BY k1
-UNION ALL
--- speed_tests: per-relay test count plus the sums the caller averages. v1=tests,
--- v2=Σ download_mbps_milli, v3=Σ ttfb_ms.
-SELECT 'speed_tests', k1, NULL, SUM(n)::bigint, SUM(s1)::bigint, SUM(s2)::bigint, NULL
-FROM event_counts WHERE kind = 'speed' GROUP BY k1`
+FROM event_counts WHERE kind = 'relay_seen' GROUP BY k1`
 
 var (
 	telemetryOverviewEventsQuery = telemetryEventPathCTEs + telemetryOverviewBody
@@ -545,19 +533,107 @@ FROM session_rows
 JOIN page USING (session_id)
 ORDER BY last_seen_at DESC, session_id`
 
-// telemetrySessionPageRollupQuery is the same page straight off
-// telemetry_sessions, with the window's total as a scalar subquery.
-var telemetrySessionPageRollupQuery = `WITH session_rows AS (
+// telemetrySessionDefaultOrder is the sessions page's default ORDER BY and the
+// tiebreak under every column sort.
+const telemetrySessionDefaultOrder = `last_seen_at DESC, session_id`
+
+// sessionSortSQL carries sessionSortKeys' definitions as expressions over the
+// session row columns, NULL where a session has no value for the column.
+// Text sorts under the "C" collation so it matches Go's byte order.
+var sessionSortSQL = map[string]string{
+	"status":      telemetrySessionBadge + ` COLLATE "C"`,
+	"failure":     `NULLIF(concat_ws(' ', NULLIF(failure_stage, ''), NULLIF(failure_reason, '')), '') COLLATE "C"`,
+	"session":     `NULLIF(session_id, '') COLLATE "C"`,
+	"client":      `NULLIF(client_id, '') COLLATE "C"`,
+	"device":      `NULLIF(` + telemetryDeviceInfoLabel + `, '') COLLATE "C"`,
+	"app_version": `NULLIF(app_version, '') COLLATE "C"`,
+	"source_ip": `(CASE WHEN ` + telemetryTrimmed(`observed_client_ip`) + ` <> '' THEN observed_client_ip
+		WHEN ` + telemetryTrimmed(`reported_client_ip`) + ` <> '' THEN reported_client_ip
+		WHEN ` + telemetryTrimmed(`fallback_source_ip`) + ` <> '' THEN fallback_source_ip END) COLLATE "C"`,
+	"location":       `NULLIF(concat_ws(' ', NULLIF(city, ''), NULLIF(country, '')), '') COLLATE "C"`,
+	"relay":          `NULLIF(relay_id, '') COLLATE "C"`,
+	"last_heartbeat": `last_heartbeat_at`,
+	"started":        `started_at`,
+	"duration":       `NULLIF(CASE WHEN ended_duration_ms = 0 THEN running_duration_ms ELSE ended_duration_ms END, 0)`,
+	"data":           `NULLIF(bytes_sent + bytes_received, 0)`,
+}
+
+// telemetrySessionBadge is sessionBadge in SQL. $3 is the window's upper
+// bound, which is now, so the heartbeat threshold is the one the queriers'
+// active flag uses.
+var telemetrySessionBadge = fmt.Sprintf(`(CASE
+		WHEN failed THEN 'failed'
+		WHEN NOT succeeded AND attempted THEN 'attempting'
+		WHEN NOT terminal AND last_heartbeat_at > $3::timestamptz - interval '%d seconds' THEN 'active'
+		WHEN succeeded THEN 'ended'
+		ELSE 'seen' END)`, int(activeSessionTimeout.Seconds()))
+
+// telemetryTrimmed is strings.TrimSpace for the ASCII whitespace telemetry
+// values can carry. The vertical tab is written in octal: Postgres escape
+// strings have no \v, and would read it as the letter.
+func telemetryTrimmed(column string) string {
+	return `btrim(` + column + `, E' \t\n\r\f\013')`
+}
+
+// telemetryDeviceInfoLabel is deviceInfoLabel in SQL: manufacturer and model
+// (the model alone when it already starts with the manufacturer), then the
+// operating system, joined by " · ".
+var telemetryDeviceInfoLabel = func() string {
+	manufacturer, model := telemetryTrimmed(`device_manufacturer`), telemetryTrimmed(`device_model`)
+	return `concat_ws(' · ',
+		NULLIF(CASE
+			WHEN ` + manufacturer + ` <> '' AND ` + model + ` <> '' THEN
+				CASE WHEN starts_with(lower(` + model + `), lower(` + manufacturer + `)) THEN ` + model + `
+				ELSE ` + manufacturer + ` || ' ' || ` + model + ` END
+			WHEN ` + manufacturer + ` <> '' THEN ` + manufacturer + `
+			ELSE ` + model + ` END, ''),
+		NULLIF(` + telemetryTrimmed(`operating_system`) + `, ''))`
+}()
+
+// telemetrySessionOrder returns the ORDER BY for a session sort, assembled
+// from the fixed table above and the direction flag, never from input.
+func telemetrySessionOrder(order sessionSort) (clause string, custom bool) {
+	expr, ok := sessionSortSQL[order.Key]
+	if !ok {
+		return telemetrySessionDefaultOrder, false
+	}
+	direction := " ASC"
+	if order.Desc {
+		direction = " DESC"
+	}
+	return expr + direction + " NULLS LAST, " + telemetrySessionDefaultOrder, true
+}
+
+// telemetrySessionPageRollupQueryFor is the same page straight off
+// telemetry_sessions in the given order, with the window's total as a scalar
+// subquery. The table has no secondary index, so every order costs the same
+// scan of the window's sessions.
+func telemetrySessionPageRollupQueryFor(order string) string {
+	return `WITH session_rows AS (
 	SELECT ` + telemetrySessionColumns + `
 	FROM telemetry_sessions
 	` + telemetryRollupSessionsWhere + `
-	ORDER BY last_seen_at DESC, session_id
+	ORDER BY ` + order + `
 	LIMIT $4 OFFSET $5
 )
 SELECT ` + telemetrySessionPageColumns + `,
 	(SELECT COUNT(*) FROM telemetry_sessions ` + telemetryRollupSessionsWhere + `)::bigint AS total_count
 FROM session_rows
-ORDER BY last_seen_at DESC, session_id`
+ORDER BY ` + order
+}
+
+// telemetrySessionPageSortedEventsQueryFor pages the event path under a
+// column sort. A sort column is only known once a session's events are
+// aggregated, so unlike the default order's two-phase page this aggregates
+// every session in the window before it ranks them.
+func telemetrySessionPageSortedEventsQueryFor(order string) string {
+	return `WITH ` + telemetryEventsCTE + `, ` + telemetrySessionRowsCTE + `
+SELECT ` + telemetrySessionPageColumns + `,
+	COUNT(*) OVER () AS total_count
+FROM session_rows
+ORDER BY ` + order + `
+LIMIT $4 OFFSET $5`
+}
 
 // telemetrySessionCountEventsQuery is the empty-page fallback for the window
 // count that the page query normally carries inline. It needs no payload
@@ -572,7 +648,7 @@ WHERE received_at > $1 AND occurred_at >= $2 AND occurred_at <= $3
 const telemetrySessionCountRollupQuery = `SELECT COUNT(*) FROM telemetry_sessions ` + telemetryRollupSessionsWhere
 
 // telemetryRelayStatsBody aggregates the window per relay for the relays
-// page: event-grain counts (successes, failures, speed-test sums, last seen,
+// page: event-grain counts (successes, failures, last seen,
 // retained class), session-grain counts (sessions, distinct clients, active
 // sessions and clients), and the modal relay_attempt_failed reason.
 // relay_events covers every relay any event named (every relay-bearing event
@@ -590,13 +666,10 @@ relay_events AS (
 		k1 AS relay_id,
 		COALESCE(SUM(n) FILTER (WHERE kind = 'relay_ok'), 0)::bigint AS successes,
 		COALESCE(SUM(n) FILTER (WHERE kind = 'relay_fail'), 0)::bigint AS failures,
-		COALESCE(SUM(n) FILTER (WHERE kind = 'speed'), 0)::bigint AS speed_tests,
-		COALESCE(SUM(s1) FILTER (WHERE kind = 'speed'), 0)::bigint AS mbps_milli_sum,
-		COALESCE(SUM(s2) FILTER (WHERE kind = 'speed'), 0)::bigint AS ttfb_ms_sum,
 		MAX(last_at) AS last_seen_at,
 		COALESCE((array_agg(v ORDER BY v_at DESC, v_occurred_at DESC) FILTER (WHERE kind = 'relay_seen' AND v IS NOT NULL))[1], '') AS node_class
 	FROM event_counts
-	WHERE kind IN ('relay_ok', 'relay_fail', 'speed', 'relay_seen')
+	WHERE kind IN ('relay_ok', 'relay_fail', 'relay_seen')
 	GROUP BY k1
 ),
 relay_sessions AS (
@@ -630,7 +703,6 @@ SELECT
 	COALESCE(s.clients, 0) AS clients,
 	COALESCE(s.active_sessions, 0) AS active_sessions,
 	COALESCE(s.active_clients, 0) AS active_clients,
-	e.speed_tests, e.mbps_milli_sum, e.ttfb_ms_sum,
 	e.last_seen_at
 FROM relay_events e
 LEFT JOIN relay_sessions s USING (relay_id)
@@ -643,7 +715,7 @@ WHERE e.node_class <> '' OR e.relay_id = ANY($5)
 UNION ALL
 SELECT '', '', 0, 0, '', 0, 0, 0,
 	COUNT(DISTINCT sessions.client_id) FILTER (WHERE sessions.active)::bigint,
-	0, 0, 0, NULL
+	NULL
 FROM sessions
 JOIN relay_events trusted ON trusted.relay_id = sessions.relay_id
 	AND (trusted.node_class <> '' OR trusted.relay_id = ANY($5))`
@@ -789,7 +861,7 @@ func (s *PostgresTelemetrySink) TelemetryOverview(now time.Time, window time.Dur
 	if s.useRollup(window) {
 		query = telemetryOverviewRollupQuery
 	}
-	trend, counts, relayFailureReasons, relayClasses, speedTests, err := s.queryTelemetryOverviewAggregates(ctx, query, sessionArgs, now, window)
+	trend, counts, relayFailureReasons, relayClasses, err := s.queryTelemetryOverviewAggregates(ctx, query, sessionArgs, now, window)
 	if err != nil {
 		return telemetryOverview{}, err
 	}
@@ -823,18 +895,18 @@ func (s *PostgresTelemetrySink) TelemetryOverview(now time.Time, window time.Dur
 	overview.AccessOutcomes = sortedCounts(counts["access_outcomes"], accessPanelLimit)
 	overview.RelaySources = sortedCounts(counts["relay_sources"], accessPanelLimit)
 	overview.TopRelays = topRelaySummaries(counts["relay_successes"], counts["relay_failures"], relayFailureReasons)
-	overview.SpeedTests = speedTests
 	applyTelemetryRelayClasses(&overview, relayClasses)
 	return overview, nil
 }
 
 // TelemetrySessions implements TelemetryQuerier with LIMIT/OFFSET pagination.
-// The page query ranks sessions with a payload-free scan (or, on the rollup
-// path, straight off telemetry_sessions), aggregates only the requested page,
+// In the default order the page query ranks sessions with a payload-free scan
+// (or, on the rollup path, straight off telemetry_sessions), aggregates only
+// the requested page,
 // and carries the window's total session count inline, so the common case
 // runs a single statement; only an empty page falls back to a standalone
 // count for the handler's offset clamp.
-func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Duration, offset, limit int) ([]sessionSummary, int, error) {
+func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Duration, offset, limit int, order sessionSort) ([]sessionSummary, int, error) {
 	if err := s.flush(); err != nil {
 		slog.Error("could not flush telemetry before read", "error", err)
 	}
@@ -842,9 +914,13 @@ func (s *PostgresTelemetrySink) TelemetrySessions(now time.Time, window time.Dur
 	defer cancel()
 	eventArgs, _ := telemetryWindowArgs(now, window)
 
+	orderBy, custom := telemetrySessionOrder(order)
 	pageQuery, countQuery := telemetrySessionPageEventsQuery, telemetrySessionCountEventsQuery
+	if custom {
+		pageQuery = telemetrySessionPageSortedEventsQueryFor(orderBy)
+	}
 	if s.useRollup(window) {
-		pageQuery, countQuery = telemetrySessionPageRollupQuery, telemetrySessionCountRollupQuery
+		pageQuery, countQuery = telemetrySessionPageRollupQueryFor(orderBy), telemetrySessionCountRollupQuery
 	}
 	page, total, err := s.queryTelemetrySessionPage(ctx, pageQuery, eventArgs, now, limit, offset)
 	if err != nil {
@@ -892,11 +968,10 @@ func (s *PostgresTelemetrySink) TelemetryRelayStats(now time.Time, window time.D
 	stats := relayTelemetryStats{}
 	for rows.Next() {
 		var row relayStatRow
-		var successes, failures, sessions, clients, activeSessions, activeClients, speedTests, mbpsMilliSum, ttfbMSSum int64
+		var successes, failures, sessions, clients, activeSessions, activeClients int64
 		var lastSeenAt *time.Time
 		if err := rows.Scan(&row.RelayID, &row.NodeClass, &successes, &failures, &row.TopFailureReason,
-			&sessions, &clients, &activeSessions, &activeClients,
-			&speedTests, &mbpsMilliSum, &ttfbMSSum, &lastSeenAt); err != nil {
+			&sessions, &clients, &activeSessions, &activeClients, &lastSeenAt); err != nil {
 			return relayTelemetryStats{}, fmt.Errorf("scan telemetry relay stats: %w", err)
 		}
 		if row.RelayID == "" {
@@ -907,8 +982,6 @@ func (s *PostgresTelemetrySink) TelemetryRelayStats(now time.Time, window time.D
 		row.Successes, row.Failures = int(successes), int(failures)
 		row.Sessions, row.Clients = int(sessions), int(clients)
 		row.ActiveSessions, row.ActiveClients = int(activeSessions), int(activeClients)
-		row.SpeedTests = int(speedTests)
-		applyRelaySpeedAverages(&row, mbpsMilliSum, ttfbMSSum)
 		if lastSeenAt != nil {
 			row.LastSeenAt = lastSeenAt.UTC()
 		}
@@ -924,9 +997,9 @@ func (s *PostgresTelemetrySink) TelemetryRelayStats(now time.Time, window time.D
 // queryTelemetryOverviewAggregates runs the single overview statement and
 // demultiplexes its kind-tagged rows back into the shapes the overview builder
 // expects: the trend (pre-filled with empty buckets so gaps render as
-// zeros), the totals and count groups, per-relay failure-reason counts and
-// retained classes, and the speed-test summaries.
-func (s *PostgresTelemetrySink) queryTelemetryOverviewAggregates(ctx context.Context, query string, args []any, now time.Time, window time.Duration) (trend []trendPoint, counts, relayFailureReasons map[string]map[string]int, relayClasses map[string]string, speedTests []speedTestSummary, err error) {
+// zeros), the totals and count groups, and per-relay failure-reason counts
+// and retained classes.
+func (s *PostgresTelemetrySink) queryTelemetryOverviewAggregates(ctx context.Context, query string, args []any, now time.Time, window time.Duration) (trend []trendPoint, counts, relayFailureReasons map[string]map[string]int, relayClasses map[string]string, err error) {
 	// Pre-fill every bucket like the in-memory path so the trend spans the
 	// whole window even where no events landed; the hourly rows add into their
 	// bucket by index (one each, or a UTC day's worth on the long windows).
@@ -941,7 +1014,7 @@ func (s *PostgresTelemetrySink) queryTelemetryOverviewAggregates(ctx context.Con
 
 	rows, err := s.pool.Query(ctx, query, args...)
 	if err != nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("query telemetry overview aggregates: %w", err)
+		return nil, nil, nil, nil, fmt.Errorf("query telemetry overview aggregates: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -951,7 +1024,7 @@ func (s *PostgresTelemetrySink) queryTelemetryOverviewAggregates(ctx context.Con
 		var k1, k2 *string
 		var v1, v2, v3, v4 *int64
 		if err := rows.Scan(&kind, &k1, &k2, &v1, &v2, &v3, &v4); err != nil {
-			return nil, nil, nil, nil, nil, fmt.Errorf("scan telemetry overview aggregate: %w", err)
+			return nil, nil, nil, nil, fmt.Errorf("scan telemetry overview aggregate: %w", err)
 		}
 		switch kind {
 		case "trend":
@@ -969,14 +1042,6 @@ func (s *PostgresTelemetrySink) queryTelemetryOverviewAggregates(ctx context.Con
 			addCount(relayFailureReasons, stringValue(k1), stringValue(k2), int(int64Value(v1)))
 		case "relay_classes":
 			relayClasses[stringValue(k1)] = stringValue(k2)
-		case "speed_tests":
-			tests := int(int64Value(v1))
-			speedTests = append(speedTests, speedTestSummary{
-				RelayID:       stringValue(k1),
-				Tests:         tests,
-				AverageMbps:   float64(int64Value(v2)) / float64(tests) / 1000,
-				AverageTTFBMS: float64(int64Value(v3)) / float64(tests),
-			})
 		default:
 			// The remaining kinds are (name, count) groups: the totals rows keyed
 			// by metric name plus every session- and event-level count panel.
@@ -984,10 +1049,9 @@ func (s *PostgresTelemetrySink) queryTelemetryOverviewAggregates(ctx context.Con
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, nil, nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
-	speedTests = rankSpeedTests(speedTests)
-	return trend, counts, relayFailureReasons, relayClasses, speedTests, nil
+	return trend, counts, relayFailureReasons, relayClasses, nil
 }
 
 // addCount records counts[outer][inner] = count, allocating the inner map on

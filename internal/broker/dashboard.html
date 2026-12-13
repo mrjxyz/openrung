@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>OpenRung Admin · Overview</title>
+  <link rel="icon" type="image/svg+xml" href="/admin/dashboard/favicon.svg">
   <link rel="stylesheet" href="/admin/dashboard/dashboard.css">
   <style>
     .grid{display:grid;grid-template-columns:2fr 1fr;gap:14px;margin-top:14px}
@@ -15,7 +16,7 @@
 <body>
   <div class="shell">
     <aside class="sidebar">
-      <a class="brand" href="/admin/dashboard" title="OpenRung admin dashboard"><svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M8 3v26M24 3v26M8 9h16M8 16h16M8 23h16"/></svg><span><b>OPENRUNG</b><small>Admin</small></span></a>
+      <a class="brand" href="/admin/dashboard" title="OpenRung admin dashboard"><svg viewBox="0 0 256 256" aria-hidden="true"><rect width="256" height="256" rx="32" fill="#64f58b"/><g fill="#060d09" transform="rotate(18 128 128)"><rect x="101" y="52" width="13" height="38" rx="3"/><rect x="101" y="94" width="13" height="47" rx="3"/><rect x="101" y="145" width="13" height="59" rx="3"/><rect x="142" y="52" width="13" height="38" rx="3"/><rect x="142" y="94" width="13" height="47" rx="3"/><rect x="142" y="145" width="13" height="59" rx="3"/><rect x="101" y="60" width="54" height="13" rx="3"/><rect x="101" y="111" width="54" height="13" rx="3"/><rect x="101" y="162" width="54" height="13" rx="3"/></g></svg><span><b>OPENRUNG</b><small>Admin</small></span></a>
       <nav class="nav" aria-label="Sections">
         <div class="nav-title">Monitor</div>
         <a class="current" aria-current="page" href="/admin/dashboard"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><rect x="1.5" y="1.5" width="5" height="5" rx="1"/><rect x="9.5" y="1.5" width="5" height="5" rx="1"/><rect x="1.5" y="9.5" width="5" height="5" rx="1"/><rect x="9.5" y="9.5" width="5" height="5" rx="1"/></svg>Overview</a>
@@ -53,7 +54,6 @@
           <article class="panel"><h2>Per-user access</h2><div id="access"></div></article>
           <article class="panel"><h2>Top applications</h2><div id="apps"></div></article>
           <article class="panel"><h2>Top relays</h2><div class="scroll"><table><thead><tr><th>Relay</th><th>Success</th><th>Failed attempts</th><th>Top failure</th></tr></thead><tbody id="relays"></tbody></table></div></article>
-          <article class="panel"><h2>Speed tests by relay</h2><div class="scroll"><table><thead><tr><th>Relay</th><th>Tests</th><th>Avg Mbps</th><th>Avg TTFB</th></tr></thead><tbody id="speeds"></tbody></table></div></article>
         </section>
         <section class="panel" style="margin-top:14px"><h2>Recent sessions</h2><div class="scroll"><table><thead><tr><th>Status</th><th>Failure</th><th>Session</th><th>Client</th><th>Device info</th><th>App version</th><th>Source IP</th><th>Location</th><th>Relay</th><th>Last heartbeat</th><th>Started</th><th>Duration</th><th>Data</th></tr></thead><tbody id="sessions"></tbody></table></div><div class="pager"><span id="pageInfo"></span><button id="prevPage" type="button">&lsaquo; Prev</button><button id="nextPage" type="button">Next &rsaquo;</button></div></section>
       </main>
@@ -63,7 +63,7 @@
   <script>
     const bytes=value=>{if(!value)return '—';const units=['B','KB','MB','GB','TB'];let n=value,i=0;while(n>=1024&&i<units.length-1){n/=1024;i++}return (i?n.toFixed(1):String(n))+' '+units[i]};
     // The overview's rankings arrive capped at the broker's top 10.
-    const PAGE_SIZE=25,RANK_LIMIT=10;let loading=false,sessionOffset=0,lastTrend=null;
+    const PAGE_SIZE=25,RANK_LIMIT=10;let loading=false,sessionOffset=0,sessionSeq=0,lastTrend=null;
     function empty(cols){return `<tr><td colspan="${cols}" class="empty">No telemetry in this window</td></tr>`}
     function failureCell(x){const label=[x.failure_stage,x.failure_reason].filter(Boolean).join(' · ')||'—';return `<td${x.failure_detail?` title="${esc(x.failure_detail)}"`:''}>${esc(label)}</td>`}
     // One badge per session: live sessions read "active", finished successful
@@ -126,19 +126,23 @@
       // Two independent closed token sets, so each donut keeps its own colours.
       $('access').innerHTML=data.access_outcomes?.length||data.relay_sources?.length?`<div class="pair"><div><div class="pie-title">Outcome</div>${donut(data.access_outcomes,{empty:'No access-capable connects',unit:'connects'})}</div><div><div class="pie-title">Relay source</div>${donut(data.relay_sources,{empty:'No access-capable successes',unit:'successes'})}</div></div>`:'<div class="empty">No access-capable connects in this window</div>';
       $('apps').innerHTML=donut(data.top_applications,{limit:RANK_LIMIT});
-      $('relays').innerHTML=data.top_relays?.length?data.top_relays.map(x=>`<tr><td class="truncate" title="${esc(x.relay_id)}${nodeTitle(x.node_class)}">${relayName(esc(x.label||x.relay_id),x.node_class)}</td><td>${number(x.successes)}</td><td>${number(x.failures)}</td><td>${esc(x.top_failure_reason||'—')}</td></tr>`).join(''):empty(4);
-      $('speeds').innerHTML=data.speed_tests?.length?data.speed_tests.map(x=>`<tr><td class="truncate" title="${esc(x.relay_id)}${nodeTitle(x.node_class)}">${relayName(esc(x.label||x.relay_id),x.node_class)}</td><td>${number(x.tests)}</td><td>${x.average_mbps.toFixed(2)}</td><td>${x.average_ttfb_ms.toFixed(0)} ms</td></tr>`).join(''):empty(4);
+      $('relays').innerHTML=data.top_relays?.length?data.top_relays.map(x=>`<tr><td class="truncate"${sortAttr(x.label||x.relay_id)} title="${esc(x.relay_id)}${nodeTitle(x.node_class)}">${relayName(esc(x.label||x.relay_id),x.node_class)}</td><td${sortAttr(x.successes)}>${number(x.successes)}</td><td${sortAttr(x.failures)}>${number(x.failures)}</td><td>${esc(x.top_failure_reason||'—')}</td></tr>`).join(''):empty(4);
+      applySort('relays');
       markUpdated(data.generated_at);
     }
     function renderSessions(data){
       const rows=data.sessions||[];
       $('sessions').innerHTML=rows.length?rows.map(x=>`<tr><td>${sessionBadge(x)}</td>${failureCell(x)}<td>${copyable(x.session_id,(x.session_id||"").slice(0,8))}</td><td>${copyable(x.client_id,(x.client_id||'').slice(0,8))}</td><td class="truncate" title="${esc(x.device_info||'')}">${esc(x.device_info||'Unknown')}</td><td>${esc(x.app_version||'—')}</td><td>${esc(x.source_ip||'—')}</td>${locationCell(x)}<td class="truncate" title="${esc(x.relay_id||'')}${nodeTitle(x.relay_node_class)}">${relayName(esc(x.relay_label||x.relay_id||'—'),x.relay_node_class)}</td><td>${timeCell(x.last_heartbeat_at)}</td><td>${timeCell(x.started_at)}</td><td>${x.duration_ms?Math.round(x.duration_ms/1000)+'s':'—'}</td><td title="&uarr; ${bytes(x.bytes_sent)} · &darr; ${bytes(x.bytes_received)}">${bytes((x.bytes_sent||0)+(x.bytes_received||0))}</td></tr>`).join(''):empty(13);
+      applySort('sessions');
       $('pageInfo').textContent=data.total?`${data.offset+1}–${data.offset+rows.length} of ${number(data.total)} sessions`:'No sessions in this window';
       $('prevPage').disabled=data.offset<=0;
       $('nextPage').disabled=data.offset+rows.length>=data.total;
     }
+    // Latest-wins: a header click can start a page request while another is
+    // in flight, and only the newest response is rendered.
     async function loadSessions(){
-      const data=await fetchJSON(`/admin/api/dashboard/sessions?window=${encodeURIComponent($('window').value)}&offset=${sessionOffset}&limit=${PAGE_SIZE}`);
+      const seq=++sessionSeq,data=await fetchJSON('/admin/api/dashboard/sessions?'+new URLSearchParams({window:$('window').value,offset:String(sessionOffset),limit:String(PAGE_SIZE),...sortQuery('sessions')}));
+      if(seq!==sessionSeq)return;
       // If the window shrank underneath the current page, snap back to the last one.
       if(!data.sessions?.length&&data.total>0&&sessionOffset>0){sessionOffset=Math.floor((data.total-1)/PAGE_SIZE)*PAGE_SIZE;return loadSessions()}
       sessionOffset=data.offset;renderSessions(data);
@@ -148,6 +152,9 @@
     async function flipPage(delta){if(loading)return;sessionOffset=Math.max(0,sessionOffset+delta*PAGE_SIZE);try{await loadSessions()}catch(error){status('Could not load sessions: '+error.message,true)}}
     $('refresh').addEventListener('click',()=>load({resetPage:true}));setupWindow(()=>load({resetPage:true}));
     $('prevPage').addEventListener('click',()=>flipPage(-1));$('nextPage').addEventListener('click',()=>flipPage(1));
+    // The sessions table is sorted by the broker across every page, one key per
+    // column; the relay column sorts by relay ID, so one relay's sessions group.
+    serverSort('sessions',['status','failure','session','client','device','app_version','source_ip','location','relay','last_heartbeat','started','duration','data'],()=>{sessionOffset=0;loadSessions().catch(error=>status('Could not load sessions: '+error.message,true))});
     // Label density depends on the chart width, so re-fit on resize/rotation.
     let resizeTimer=0;addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>lastTrend&&renderTrend(lastTrend),150)});
     setupRefresh({load});

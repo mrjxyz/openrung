@@ -481,7 +481,11 @@ transports. Everything platform-specific reaches the engine through narrow
 interfaces: event sink, persistence, OS proxy control, elevation, and the NAT
 punch transport (`PunchEstablisher`), implemented in the root module's
 `internal/enginepunch` over `internal/punch`'s quic-go transport and wired in
-by each host. Relay wire
+by each host. The tunnel core is behind a seam too: a `TunnelRuntime` executes
+the sing-box config the engine builds, and a runtime that also implements
+`SpecRuntime` is handed a core-neutral `TunnelSpec` instead and is reached
+through its runs' dialer rather than a loopback proxy port (see the module
+README). Relay wire
 types come from `brokerapi`'s exported relay schema and WSS transport
 mechanics from `wsscore`, both pinned by version in the module's `go.mod` for
 external consumers while in-repo builds resolve them through local `replace`
@@ -517,6 +521,37 @@ directives.
 5. Mobile repositories explicitly update the pinned tag, rebuild their native
    bindings, run platform VPN tests, and publish their own application
    release. A module tag alone does not update a mobile binary.
+
+### SDK Core
+
+The nested `sdkcore/` Go module (`github.com/openrung/openrung/sdkcore`) is
+the client engine in the form another application embeds. It is a fourth host
+of `connectcore`, beside the terminal client, the desktop app and the mobile
+apps, and it differs from them in three ways:
+
+- **Proxy-only, in-app.** There is no VPN and no OS proxy setting. The SDK
+  owns a loopback proxy (HTTP CONNECT and SOCKS5, with credentials generated
+  per process) that the application points its own HTTP client at.
+- **Declared hosts, direct first.** The application declares which hosts are
+  its backends. Every other host always goes direct. A declared host goes
+  direct first and through a relay only once the direct path has failed; the
+  proxy never sends application data twice (see the module README for the
+  exact rule).
+- **Xray-core in the process.** The tunnel core is Xray-core behind the
+  `SpecRuntime` seam (`sdkcore/xrayrt`), not sing-box, with one outbound and
+  no inbound. The proxy reaches the tunnel through `Engine.DialTunnel`, so
+  nothing listens for it.
+
+The module must stay linkable by applications under other licenses, which is
+why it has its own tunnel core and why `sdkcore/license-gate.sh` checks every
+module it links (see the module README). `sdkcore/cmd/sdkclient` is a
+headless host for the lab and for debugging. The bindings and wrappers that
+applications call are built on top of the module in their own repository.
+
+Releases follow the nested-module rule in [versioning](versioning.md):
+`sdkcore/go.mod` requires the released `brokerapi`, `connectcore`, `punchcore`
+and `wsscore` versions, CI keeps those requires equal to the siblings'
+`VERSION` files, and merging a change tags `sdkcore/vX.Y.Z`.
 
 ### Mobile Client
 

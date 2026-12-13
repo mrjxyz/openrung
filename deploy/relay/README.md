@@ -151,6 +151,42 @@ leave them off as well, and a broker without lease support leaves the relay
 serving the shared credential only. `OPENRUNG_ACCESS_LEASES=off` disables the
 capability explicitly.
 
+### Usage page
+
+A relay that manages its xray also turns on xray's own counters and reads
+them once a minute: which per-client credentials are connected, and the relay
+inbound's traffic totals. It keeps the totals in memory (a hash of each
+credential label, never the label, and nothing about client addresses or
+destinations), so they start again from zero whenever the relay restarts or
+updates, and reports them on its heartbeat. When the broker serves a
+[usage page](../../docs/api.md#relay-usage-page), the relay logs its private
+link once as `usage page: <link>`, and the one-line script prints it with its
+closing lines. Anyone holding the link can open the page.
+Counting people needs clients to connect to xray directly: with
+`-connection-log` (the connection observer) or WSS fronts they reach it from
+loopback, and the relay then reports traffic only.
+`OPENRUNG_USAGE_STATS=off` turns the counting off.
+
+### Dashboard
+
+The running relay also keeps its current status in a file of its own
+(`-status-file`, by default `openrung-relay-status.json` in the temporary
+directory, which in the container is the `/tmp` tmpfs): state, public and
+access address, time running, the usage totals above and the average speed
+between counter readings. It is rewritten every few seconds, removed when the
+relay stops, and never leaves the host. `relay -dashboard` reads it and shows
+it as a live terminal screen; `q` leaves the screen and the relay keeps
+running. Without a terminal it prints the same numbers once.
+
+```sh
+docker exec -it openrung-relay relay -dashboard
+```
+
+The one-line script installs that command as `openrung-relay` (run it with
+`sudo openrung-relay`) and, on a terminal, ends inside the screen;
+`OPENRUNG_DASHBOARD=0` only prints the command. Like the usage page, the
+numbers start again from zero whenever the relay restarts or updates.
+
 ## Run
 
 ### One-line volunteer VPS bring-up
@@ -336,10 +372,13 @@ docker run -d --name openrung-relay --restart unless-stopped \
 If you publish via the CI workflow, pull instead of building:
 
 ```sh
-docker pull ghcr.io/openrung/openrung-relay:main
+docker pull ghcr.io/openrung/openrung-relay:stable
 ```
 
-The cloud provisioning helpers pull this public canonical package by default.
+`stable` is the release recommended for volunteers and the default image of
+`volunteer-up.sh`. `X.Y.Z` pins one release, and `main` tracks the development
+branch. The cloud provisioning helpers pull this public canonical package by
+default.
 
 ### Relay releases and build identity
 
@@ -349,6 +388,17 @@ be named `relay-vX.Y.Z` and match that file. The image workflow publishes the
 corresponding `X.Y.Z` image tag, while ordinary `main` images report a
 development build containing the source commit (for example,
 `relay/0.1.0-dev+sha.c4b2c65`).
+
+A release does not move `stable`. Promote it by running the `relay-stable`
+workflow with the version:
+
+```sh
+gh workflow run relay-stable.yml -f version=X.Y.Z
+```
+
+The workflow points `stable` at the existing `X.Y.Z` image without rebuilding
+it; running it with an earlier version rolls back. Relays pick the new image up
+the next time their operator re-runs `volunteer-up.sh`.
 
 The version and full revision are compiled into the binary and attached to the
 image as OCI metadata. Inspect a binary directly with:

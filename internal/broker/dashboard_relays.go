@@ -70,9 +70,6 @@ type relayStatRow struct {
 	Clients          int       `json:"clients"`
 	ActiveSessions   int       `json:"active_sessions"`
 	ActiveClients    int       `json:"active_clients"`
-	SpeedTests       int       `json:"speed_tests"`
-	AverageMbps      float64   `json:"average_mbps"`
-	AverageTTFBMS    float64   `json:"average_ttfb_ms"`
 	LastSeenAt       time.Time `json:"last_seen_at"`
 }
 
@@ -104,8 +101,6 @@ func buildRelayTelemetryStats(records []TelemetryRecord, now time.Time, window t
 	sessions := make(map[string]*sessionState)
 	rows := make(map[string]*relayStatRow)
 	reasons := make(map[string]map[string]int)
-	type speedSums struct{ mbpsMilli, ttfbMS int64 }
-	speeds := make(map[string]*speedSums)
 
 	rowFor := func(id string) *relayStatRow {
 		row := rows[id]
@@ -167,17 +162,6 @@ func buildRelayTelemetryStats(records []TelemetryRecord, now time.Time, window t
 				}
 				reasons[event.RelayID][reason]++
 			}
-		case "speed_test_completed":
-			if event.RelayID != "" {
-				rowFor(event.RelayID).SpeedTests++
-				sums := speeds[event.RelayID]
-				if sums == nil {
-					sums = &speedSums{}
-					speeds[event.RelayID] = sums
-				}
-				sums.mbpsMilli += event.Measurements["download_mbps_milli"]
-				sums.ttfbMS += event.Measurements["time_to_first_byte_ms"]
-			}
 		}
 	}
 
@@ -214,24 +198,11 @@ func buildRelayTelemetryStats(records []TelemetryRecord, now time.Time, window t
 		row.Clients = len(relayClients[id])
 		row.ActiveClients = len(relayActiveClients[id])
 		row.TopFailureReason = topFailureReason(reasons[id])
-		if sums := speeds[id]; sums != nil {
-			applyRelaySpeedAverages(row, sums.mbpsMilli, sums.ttfbMS)
-		}
 		stats.Relays = append(stats.Relays, *row)
 	}
 	stats.ActiveClients = len(activeClients)
 	sortRelayStatRows(stats.Relays)
 	return stats
-}
-
-// applyRelaySpeedAverages derives the row's speed averages from the window's
-// sums. Shared by both queriers so float rounding is identical.
-func applyRelaySpeedAverages(row *relayStatRow, mbpsMilliSum, ttfbMSSum int64) {
-	if row.SpeedTests <= 0 {
-		return
-	}
-	row.AverageMbps = float64(mbpsMilliSum) / float64(row.SpeedTests) / 1000
-	row.AverageTTFBMS = float64(ttfbMSSum) / float64(row.SpeedTests)
 }
 
 // sortRelayStatRows orders busiest-first — active sessions, then window
@@ -325,11 +296,14 @@ type relayPanelRow struct {
 	AccessReachable *bool `json:"access_reachable,omitempty"`
 	// Reachable is the latest inbound probe of the endpoint: absent until the
 	// broker has probed the relay, false while it is withheld from clients.
-	Reachable       *bool      `json:"reachable,omitempty"`
-	Transport       string     `json:"transport,omitempty"`
-	City            string     `json:"city,omitempty"`
-	Country         string     `json:"country,omitempty"`
-	CountryCode     string     `json:"country_code,omitempty"`
+	Reachable   *bool  `json:"reachable,omitempty"`
+	Transport   string `json:"transport,omitempty"`
+	City        string `json:"city,omitempty"`
+	Country     string `json:"country,omitempty"`
+	CountryCode string `json:"country_code,omitempty"`
+	// Network is the network announcing the relay's exit address, which for
+	// a hosted relay names its provider. Operator-only.
+	Network         string     `json:"network,omitempty"`
 	RelayVersion    string     `json:"relay_version,omitempty"`
 	MaxSessions     int        `json:"max_sessions,omitempty"`
 	MaxMbps         int        `json:"max_mbps,omitempty"`
@@ -345,9 +319,6 @@ type relayPanelRow struct {
 	Successes        int        `json:"successes"`
 	Failures         int        `json:"failures"`
 	TopFailureReason string     `json:"top_failure_reason,omitempty"`
-	SpeedTests       int        `json:"speed_tests,omitempty"`
-	AverageMbps      float64    `json:"average_mbps,omitempty"`
-	AverageTTFBMS    float64    `json:"average_ttfb_ms,omitempty"`
 	LastSeenAt       *time.Time `json:"last_seen_at,omitempty"`
 }
 
@@ -384,6 +355,7 @@ func buildRelaysPanel(descriptors []relay.Descriptor, stats relayTelemetryStats,
 			City:            desc.City,
 			Country:         desc.Country,
 			CountryCode:     desc.CountryCode,
+			Network:         desc.ExitNetwork,
 			RelayVersion:    desc.RelayVersion,
 			MaxSessions:     desc.MaxSessions,
 			MaxMbps:         desc.MaxMbps,
@@ -456,9 +428,6 @@ func applyRelayStatRow(row *relayPanelRow, stats relayStatRow) {
 	row.Successes = stats.Successes
 	row.Failures = stats.Failures
 	row.TopFailureReason = stats.TopFailureReason
-	row.SpeedTests = stats.SpeedTests
-	row.AverageMbps = stats.AverageMbps
-	row.AverageTTFBMS = stats.AverageTTFBMS
 	row.LastSeenAt = timePointer(stats.LastSeenAt)
 	if row.NodeClass == "" {
 		row.NodeClass = stats.NodeClass

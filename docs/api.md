@@ -6,8 +6,8 @@ All API paths are currently versioned under `/api/v1`.
 
 The unauthenticated endpoints (`GET /api/v1/relays`, `POST
 /api/v1/wss/tickets`, `POST /api/v1/users/challenge`, `POST
-/api/v1/users/auth`, `POST /api/v1/telemetry/events`, and `GET
-/api/v1/speed-test`) and `POST /api/v1/access` are rate limited. Requests over the budget receive `429
+/api/v1/users/auth`, and `POST /api/v1/telemetry/events`) and `POST
+/api/v1/access` are rate limited. Requests over the budget receive `429
 Too Many Requests` with a `Retry-After` header (seconds); clients should back
 off and retry only within their bounded operation deadline. Most endpoints use
 the real client IP resolved through trusted proxies. WSS ticket requests also
@@ -19,8 +19,8 @@ limits remain mandatory.
 Each of these per-client budgets is broker-host configuration, set as
 `<per-second rate>:<burst>` in `OPENRUNG_RATE_LIMIT_RELAY_LIST`,
 `OPENRUNG_RATE_LIMIT_WSS_TICKET`, `OPENRUNG_RATE_LIMIT_USER_AUTH`,
-`OPENRUNG_RATE_LIMIT_ACCESS`, `OPENRUNG_RATE_LIMIT_TELEMETRY`,
-`OPENRUNG_RATE_LIMIT_SPEED_TEST` and `OPENRUNG_RATE_LIMIT_RELAY_REGISTRATION`
+`OPENRUNG_RATE_LIMIT_ACCESS`, `OPENRUNG_RATE_LIMIT_TELEMETRY` and
+`OPENRUNG_RATE_LIMIT_RELAY_REGISTRATION`
 (registration, heartbeat and lease polling share one budget). Clients must not
 assume any particular budget; they react only to `429` and `Retry-After`.
 
@@ -153,34 +153,10 @@ The JSONL sink updates the dashboard's in-memory records immediately, flushes
 buffered JSONL output every five seconds, syncs it to durable storage every 30
 seconds, and performs a final flush and sync during graceful broker shutdown.
 
-The Settings screen offers a manual relay speed test. It downloads from the
-configured broker, avoiding a dependency on external DNS while the VPN is
-active. It performs a 1 MB warm-up followed by a measured 10 MB download through
-the active tunnel and emits `speed_test_completed` with the active `relay_id`
-and these measurements:
-
-```json
-{
-  "bytes_downloaded": 10000000,
-  "download_duration_ms": 2140,
-  "time_to_first_byte_ms": 182,
-  "download_mbps_milli": 37383
-}
-```
-
-`download_mbps_milli` stores Mbps multiplied by 1,000, so `37383` represents
-37.383 Mbps. Speed-test results are shown to the user and on the operator
-dashboard; they are not a [relay ranking](#ranking-breakdown) input.
-
-```http
-GET /api/v1/speed-test?bytes=10000000
-```
-
-The broker streams the requested number of bytes with caching disabled and
-rejects requests larger than 25 MB. Because each stream is expensive for broker
-egress, only a few speed tests may run concurrently in addition to the per-IP
-rate limit; a busy broker answers `429` with `Retry-After`, and the app should
-retry the measurement later rather than treat it as a failure.
+The broker no longer serves `GET /api/v1/speed-test`, and the apps no longer
+measure speed against it. `speed_test_completed` and `speed_test_failed` events
+from older app versions are still accepted and stored like any other event, but
+nothing reads them.
 
 ### WSS handshake failure taxonomy
 
@@ -333,13 +309,24 @@ The overview embeds only the 25 most recent sessions; the full session list for
 a window is paged through:
 
 ```http
-GET /admin/api/dashboard/sessions?window=24h&offset=0&limit=25
+GET /admin/api/dashboard/sessions?window=24h&offset=0&limit=25&sort=&order=
 ```
 
 `offset` is the zero-based position into the window's sessions ordered newest
 first, and `limit` accepts 1 to 100 (default 25). The response reports `total`
 alongside the page so clients can render pagination controls; an offset past
 the end returns an empty page rather than an error.
+
+`sort` orders the whole window by one of the table's columns before it is
+paged: `status` (the badge shown: active, attempting, ended, failed or
+seen), `failure`, `session`, `client`, `device`, `app_version`,
+`source_ip`, `location`, `relay` (the relay ID), `last_heartbeat`, `started`,
+`duration` or `data`. `order` is `asc` or `desc` (default `desc`) and is only
+accepted with `sort`. Sessions with no value for the column come last in
+either direction, ties keep the newest-first order, and text compares by byte.
+The response echoes `sort` and `order` when a column sort applied. On the
+page, clicking a column header cycles ascending, descending and the default
+order.
 
 Recent session entries include the Android API level, city, ISP, organization,
 ASN, and — when the client reports traffic counters — `bytes_sent` and
@@ -348,7 +335,7 @@ top-ISP rankings counted by unique session.
 
 Every view that names a relay colours the name by the relay's broker-attested
 class — bright green for `foundation`, orange for `volunteer` — across the
-top-relay, speed-test, and active-by-relay rankings and the relay column of
+top-relay and active-by-relay rankings and the relay column of
 recent sessions. A visible `FND` or `VOL` marker and accessible label repeat the
 class on every coloured name; the full class also appears in its hover tooltip.
 When an accepted event names an active relay, the broker records that relay's
@@ -384,12 +371,11 @@ registered (`offline_relays`), live sessions across the fleet, and the distinct
 count of clients currently connected through any relay.
 
 Each relay row carries the registry half for online relays — label, class,
-public endpoint, access address and operator contact (when the relay registered them), transport, exit location (city/country as resolved by the
-broker), relay software version, capacity, punch/WSS capability, registration
+public endpoint, access address and operator contact (when the relay registered them), transport, exit location and network (city/country and the network announcing the
+exit address, as resolved by the broker), relay software version, capacity, punch/WSS capability, registration
 and last-heartbeat times — merged with per-relay telemetry for the window:
 currently connected clients and active sessions, unique clients and sessions,
-successful and failed attempts with the modal failure reason, and average
-speed-test results. Relays that appear only in telemetry are listed as offline
+and successful and failed attempts with the modal failure reason. Relays that appear only in telemetry are listed as offline
 rows so a crashed or expired relay stays visible for the retention window; they
 keep the node class retained with their telemetry. Rows order online first,
 busiest first.
@@ -413,7 +399,7 @@ The sidebar's Users page (`/admin/dashboard/users`) is the operator's view of
 [access leases](#relay-lease-sync), backed by:
 
 ```http
-GET /admin/api/dashboard/users?status=&sort=last_auth&offset=0&limit=50
+GET /admin/api/dashboard/users?status=&sort=last_auth&order=desc&offset=0&limit=50
 GET /admin/api/dashboard/users/{ref}
 PUT /admin/api/dashboard/users/{id}/status
 ```
@@ -765,6 +751,72 @@ echoes the recorded value as `access_leases` (absent when `false`); a relay
 starts its lease syncer only when the echo is present, so a broker that
 predates leases leaves the relay serving the shared credential alone. The
 capability is private registration state and never appears in relay lists.
+
+### Relay usage page
+
+A relay can show its operator what it is doing. The relay is the source of
+every usage number; the broker stores none of them.
+
+A relay that manages its xray counts, in memory, the per-client credentials
+it has seen connected and the traffic it has carried, and adds the totals to
+its heartbeat as an optional `usage` object:
+
+```json
+"usage": {
+  "uptime_s": 4920,
+  "read_age_s": 12,
+  "people": 41,
+  "online_now": 3,
+  "bytes_up": 2000000000,
+  "bytes_down": 16500000000
+}
+```
+
+Times are ages in seconds, measured by the relay when it sends the report,
+never clock readings: the broker places them on its own clock from the
+report's arrival, so the relay's clock does not matter. `uptime_s` is how
+long ago the relay process started counting; every counter restarts from zero
+with it. `read_age_s` is how long ago the relay last read its counters
+successfully: while a read fails it keeps sending its latest reading, so this
+age, not the heartbeat's arrival, is how old the numbers are. `people` is the
+number of distinct per-client credentials seen connected and is an estimate:
+one client can hold more than one credential over time, and clients on the
+shared credential are not counted. `online_now` is the number connected at
+that last read. Both are omitted by a relay that cannot count connected
+credentials — xray tells them apart only when clients connect to it directly,
+not through the relay's connection observer or a WSS sidecar on loopback —
+and such a relay reports traffic only. `bytes_up` is traffic received from
+clients, `bytes_down` traffic sent to
+them. A relay that predates the field omits it, and a broker that predates it
+ignores it. `OPENRUNG_USAGE_STATS=off` on the relay turns the counting off.
+
+The broker keeps each relay's latest report in memory only, and only from a
+heartbeat that presented the lease token of an identity-bearing registration.
+A report with a negative counter or age, or a reading older than the relay's
+own uptime, is dropped and logged (at most hourly per relay). A broker restart forgets every report until the next
+heartbeat. The numbers are self-reported: they are shown on the page below
+and used for nothing else — not ranking, not the directory, not the operator
+dashboards.
+
+When the broker is configured with `OPENRUNG_RELAY_USAGE_PAGE_URL` (an
+`https` URL; plain `http` is accepted only for a loopback host), the
+response to an identity-bearing registration carries a private
+`dashboard_url`: `<that URL>/relay/<relay id>.<token>`, where the token is an
+HMAC of the relay ID under a key derived from the relay-list signing seed.
+Like `lease_token` it is returned only by the registration endpoint and never
+appears in relay lists. The link is stable for as long as the relay ID and
+the signing seed are; there is no per-relay revocation.
+
+`GET /relay/{id}.{token}` serves the page: whether the relay is registered,
+the broker's latest reachability result for its endpoint and access address
+(with the registered port and the access address's family), its version, and
+its latest usage report (kept for a week after the last heartbeat, so an
+offline relay's page still shows it). Numbers read more than a few minutes
+ago are marked as possibly out of date, whether or not the relay is still
+heartbeating. The page names no address. A wrong or missing token is a `404`. Responses are `no-store` with
+`Referrer-Policy: no-referrer`, and the route is rate limited per client.
+Without `OPENRUNG_RELAY_USAGE_PAGE_URL` the route is not registered and no
+link is handed out.
 
 ### Inbound reachability probe
 
@@ -1244,7 +1296,7 @@ latest [inbound reachability probe](#inbound-reachability-probe) failed is
 left out before ranking and page shaping. The broker uses recent
 connection successes/failures, active sessions, observed client latency, and
 the share of TCP handshakes with the relay that needed a retransmission.
-Speed-test telemetry is accepted but does not feed the ranking. The latency it
+The latency it
 scores is the median per measurement (TCP connect, internet probe) and the
 handshake share is one figure per relay, both across all clients, so neither
 can describe any one client's path; each measurement is scored on its own
@@ -1511,14 +1563,17 @@ share the operational API's limiter and exist only when both
 `OPENRUNG_API_TOKEN` and `OPENRUNG_USER_TOKEN_KEY` are configured.
 
 ```http
-GET /admin/api/users?status=disabled&sort=leases_24h&offset=0&limit=50
+GET /admin/api/users?status=disabled&sort=leases_24h&order=desc&offset=0&limit=50
 Authorization: Bearer <OPENRUNG_API_TOKEN>
 ```
 
 Lists users one page at a time. `status` (`enabled` or `disabled`) filters;
-`sort` is `last_auth` (default: most recently authenticated first),
-`leases_24h` (most leases issued in the last 24 hours first) or `enrolled`
-(newest first), with the user ID as the final tiebreak; `limit` is 1–100
+`sort` picks the column: `last_auth` (default), `leases_24h` (leases issued
+in the last 24 hours), `enrolled`, `user` (the user ID), `status`,
+`live_leases`, `relays_24h` or `disabled_reason`. `order` is `desc` (default:
+newest or largest first) or `asc`. Ties fall back to the most recently
+authenticated and then the user ID, and users with no disabled reason come
+last under `disabled_reason` in either direction. `limit` is 1–100
 (default 50) and `offset` is zero or more. Invalid parameters are `400`.
 Each row is the operator view above plus three counters derived from access
 leases — the broker keeps no per-user traffic volume, so lease activity is the
@@ -1528,6 +1583,7 @@ only volume signal:
 {
   "generated_at": "2026-10-16T16:00:00Z",
   "sort": "leases_24h",
+  "order": "desc",
   "total": 1,
   "offset": 0,
   "limit": 50,

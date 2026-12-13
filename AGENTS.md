@@ -30,6 +30,7 @@ Mobile apps live elsewhere and pin shared-module releases.
 | `connectcore/` | Shared client policy: discovery, connection lifecycle, failover and telemetry. |
 | `brokerapi/` | Broker HTTP client, response verification and relay schema. |
 | `punchcore/`, `wsscore/` | NAT punch and Reality-over-WebSocket mechanics. |
+| `sdkcore/` | Embeddable SDK core: loopback proxy, direct-first routing for declared hosts, in-process Xray-core runtime (`xrayrt/`), headless host (`cmd/sdkclient`). Embedded by apps under other licenses, so it links no GPL code: `license-gate.sh` guards what it links. |
 | `desktop/` | Client app: `vpnservice/`, `frontend/` (web shims and Go bridge) and `mobile-app/` (submodule: the UI source and split-tunnel rule sets, owned by `openrung-mobile-app`). |
 | `desktop-volunteer/` | Volunteer app: `directsetup/`, `volunteerservice/`, `frontend/`. |
 | `deploy/`, `scripts/` | Container images, compose files, the volunteer bring-up script and release helpers. Foundation provisioning and front tooling live in the private `openrung/ops` repository. |
@@ -63,6 +64,7 @@ Format changed Go files with `gofmt`; check affected modules and consumers.
 | --- | --- |
 | Root | `go vet -tags with_utls,with_external_windivert ./...`; `go test -race -tags with_utls,with_external_windivert ./...` |
 | Each affected shared module | `go vet ./...`; `go test -race ./...` |
+| `sdkcore/` | the two above, plus `sh license-gate.sh` (needs the Go version in its `go.mod`) |
 | `desktop/` | `go vet ./vpnservice/...`; `go test -race ./vpnservice/...`; `go test window_size.go window_size_test.go` |
 | `desktop-volunteer/` | `go vet ./directsetup/... ./volunteerservice/...`; `go test ./directsetup/... ./volunteerservice/...`; `go test version.go version_test.go` |
 | Either `frontend/` | `npm ci`; `npm test`; `npm run build` |
@@ -73,9 +75,9 @@ Format changed Go files with `gofmt`; check affected modules and consumers.
 - Full Wails builds need frontend assets and native dependencies; service tests alone
   do not validate the GUI. The `desktop/` frontend and app binary need `git submodule update --init`;
   change the app's screens in `openrung-mobile-app`, then move the pin. Relay integration tests need Xray pinned by `deploy/relay/Dockerfile`.
-- `make e2e` (Docker, privileged container; the `e2e` workflow runs it after merges to main) runs the end-to-end scenarios;
-  use it for changes to discovery, connection lifecycle, failover, relay registration or
-  the hub. `E2E_ARGS='-test.short'` skips the slow ones. See [the lab](test/e2e/README.md).
+- `make e2e` (Docker, privileged container; the `e2e` workflow runs it after merges to main, and the short scenarios on pull requests that touch what it runs) runs the end-to-end scenarios;
+  use it for changes to discovery, connection lifecycle, failover, relay registration,
+  the hub or the SDK core. `E2E_ARGS='-test.short'` skips the slow ones. See [the lab](test/e2e/README.md).
 - Consult the relevant CI workflow for additional checks. Report what ran and any skips.
 
 ## User responses

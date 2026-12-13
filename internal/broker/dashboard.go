@@ -42,6 +42,11 @@ var dashboardJS []byte
 //go:embed dashboard.css
 var dashboardCSS []byte
 
+// dashboardFavicon is the OpenRung mark in white on black.
+//
+//go:embed favicon.svg
+var dashboardFavicon []byte
+
 // Page placeholders substituted once, at registration, so every page's
 // footer names the running broker build without a further request.
 const (
@@ -109,6 +114,8 @@ func (d *dashboardServer) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /admin/dashboard/users", d.requireAuth(servePage(d.renderPage(usersHTML))))
 	mux.HandleFunc("GET /admin/dashboard/dashboard.js", d.requireAuth(serveAsset("text/javascript; charset=utf-8", dashboardJS)))
 	mux.HandleFunc("GET /admin/dashboard/dashboard.css", d.requireAuth(serveAsset("text/css; charset=utf-8", dashboardCSS)))
+	// The sign-in page shows the icon too, so it is served without a session.
+	mux.HandleFunc("GET /admin/dashboard/favicon.svg", serveAsset("image/svg+xml", dashboardFavicon))
 	mux.HandleFunc("GET /admin/api/dashboard/overview", d.requireAuth(d.overview))
 	mux.HandleFunc("GET /admin/api/dashboard/sessions", d.requireAuth(d.listSessions))
 	mux.HandleFunc("GET /admin/api/dashboard/relays", d.requireAuth(d.relaysPanel))
@@ -312,12 +319,15 @@ func (d *dashboardServer) overview(w http.ResponseWriter, r *http.Request) {
 }
 
 type sessionsPage struct {
-	GeneratedAt time.Time        `json:"generated_at"`
-	Window      string           `json:"window"`
-	Total       int              `json:"total"`
-	Offset      int              `json:"offset"`
-	Limit       int              `json:"limit"`
-	Sessions    []sessionSummary `json:"sessions"`
+	GeneratedAt time.Time `json:"generated_at"`
+	Window      string    `json:"window"`
+	Total       int       `json:"total"`
+	Offset      int       `json:"offset"`
+	Limit       int       `json:"limit"`
+	// Sort and Order echo a column sort; both are absent in the default order.
+	Sort     string           `json:"sort,omitempty"`
+	Order    string           `json:"order,omitempty"`
+	Sessions []sessionSummary `json:"sessions"`
 }
 
 func (d *dashboardServer) listSessions(w http.ResponseWriter, r *http.Request) {
@@ -337,9 +347,24 @@ func (d *dashboardServer) listSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("limit must be between 1 and %d", sessionsMaxPageSize))
 		return
 	}
+	order := sessionSort{Key: query.Get("sort")}
+	if _, known := sessionSortKeys[order.Key]; order.Key != "" && !known {
+		writeError(w, http.StatusBadRequest, "sort must be "+sessionSortNames)
+		return
+	}
+	ascending, ok := parseSortOrder(query.Get("order"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, sortOrderError)
+		return
+	}
+	if order.Key == "" && query.Get("order") != "" {
+		writeError(w, http.StatusBadRequest, "order needs sort")
+		return
+	}
+	order.Desc = !ascending
 
 	now := d.now().UTC()
-	page, total, err := d.querier.TelemetrySessions(now, window, offset, limit)
+	page, total, err := d.querier.TelemetrySessions(now, window, offset, limit, order)
 	if err != nil {
 		slog.Error("could not list telemetry sessions", "error", err)
 		writeError(w, http.StatusInternalServerError, "could not list telemetry sessions")
@@ -351,10 +376,14 @@ func (d *dashboardServer) listSessions(w http.ResponseWriter, r *http.Request) {
 	if d.relayDisplays != nil {
 		applySessionRelayDisplays(page, d.relayDisplays())
 	}
-	writeJSON(w, http.StatusOK, sessionsPage{
+	response := sessionsPage{
 		GeneratedAt: now, Window: window.String(),
 		Total: total, Offset: offset, Limit: limit, Sessions: page,
-	})
+	}
+	if order.Key != "" {
+		response.Sort, response.Order = order.Key, sortOrderName(ascending)
+	}
+	writeJSON(w, http.StatusOK, response)
 }
 
 func queryInt(raw string, fallback int) (int, error) {
@@ -425,8 +454,7 @@ type telemetryOverview struct {
 	// endpoint): it exists only so the in-memory querier can paginate its
 	// TelemetrySessions pages out of a single buildTelemetryOverview pass. The
 	// Postgres querier leaves it nil and pages sessions with its own query.
-	Recent     []sessionSummary   `json:"-"`
-	SpeedTests []speedTestSummary `json:"speed_tests"`
+	Recent []sessionSummary `json:"-"`
 }
 
 type overviewTotals struct {
@@ -498,15 +526,6 @@ type sessionSummary struct {
 	LastHeartbeatAt *time.Time `json:"last_heartbeat_at,omitempty"`
 }
 
-type speedTestSummary struct {
-	RelayID       string  `json:"relay_id"`
-	Label         string  `json:"label,omitempty"`
-	NodeClass     string  `json:"node_class,omitempty"`
-	Tests         int     `json:"tests"`
-	AverageMbps   float64 `json:"average_mbps"`
-	AverageTTFBMS float64 `json:"average_ttfb_ms"`
-}
-
 type sessionAccumulator struct {
 	summary            sessionSummary
 	deviceManufacturer string
@@ -572,11 +591,6 @@ func buildTelemetryOverview(records []TelemetryRecord, appCounts map[string]int,
 	relays := make(map[string]*relaySummary)
 	relayClasses := make(map[string]string)
 	relayFailureReasons := make(map[string]map[string]int)
-	type speedAccumulator struct {
-		tests      int
-		mbps, ttfb int64
-	}
-	speeds := make(map[string]*speedAccumulator)
 	buckets := make(map[time.Time]*trendPoint)
 	bucketWidth := telemetryTrendBucket(window)
 
@@ -737,17 +751,6 @@ func buildTelemetryOverview(records []TelemetryRecord, appCounts map[string]int,
 			if elapsed := event.Measurements["session_duration_ms"]; elapsed > session.runningDurationMS {
 				session.runningDurationMS = elapsed
 			}
-		case "speed_test_completed":
-			if event.RelayID != "" {
-				speed := speeds[event.RelayID]
-				if speed == nil {
-					speed = &speedAccumulator{}
-					speeds[event.RelayID] = speed
-				}
-				speed.tests++
-				speed.mbps += event.Measurements["download_mbps_milli"]
-				speed.ttfb += event.Measurements["time_to_first_byte_ms"]
-			}
 		}
 	}
 
@@ -828,17 +831,13 @@ func buildTelemetryOverview(records []TelemetryRecord, appCounts map[string]int,
 	overview.FailureReasons = sortedCounts(failureReasons, 10)
 	overview.AccessOutcomes = sortedCounts(accessOutcomes, accessPanelLimit)
 	overview.RelaySources = sortedCounts(relaySources, accessPanelLimit)
-	for relayID, speed := range speeds {
-		overview.SpeedTests = append(overview.SpeedTests, speedTestSummary{RelayID: relayID, Tests: speed.tests, AverageMbps: float64(speed.mbps) / float64(speed.tests) / 1000, AverageTTFBMS: float64(speed.ttfb) / float64(speed.tests)})
-	}
-	overview.SpeedTests = rankSpeedTests(overview.SpeedTests)
 	applyTelemetryRelayClasses(&overview, relayClasses)
 	return overview
 }
 
-// sortTopRelays and rankSpeedTests are shared by the in-memory aggregator and
-// the Postgres querier so both rank identically; the relay-ID tiebreaks make
-// truncation deterministic across backends when counts tie.
+// sortTopRelays is shared by the in-memory aggregator and the Postgres querier
+// so both rank identically; the relay-ID tiebreak makes truncation
+// deterministic across backends when counts tie.
 func sortTopRelays(relays []relaySummary) {
 	sort.Slice(relays, func(i, j int) bool {
 		if volumeI, volumeJ := relays[i].Successes+relays[i].Failures, relays[j].Successes+relays[j].Failures; volumeI != volumeJ {
@@ -846,22 +845,6 @@ func sortTopRelays(relays []relaySummary) {
 		}
 		return relays[i].RelayID < relays[j].RelayID
 	})
-}
-
-// rankSpeedTests returns the ten fastest relays. Like every other relay-keyed
-// overview panel, the cap keeps the response bounded even though anonymous
-// telemetry may name one fabricated relay ID per speed_test_completed event.
-func rankSpeedTests(speedTests []speedTestSummary) []speedTestSummary {
-	sort.Slice(speedTests, func(i, j int) bool {
-		if speedTests[i].AverageMbps != speedTests[j].AverageMbps {
-			return speedTests[i].AverageMbps > speedTests[j].AverageMbps
-		}
-		return speedTests[i].RelayID < speedTests[j].RelayID
-	})
-	if len(speedTests) > 10 {
-		speedTests = speedTests[:10]
-	}
-	return speedTests
 }
 
 // applyTelemetryRelayClasses decorates relay-keyed overview summaries from the
@@ -874,9 +857,6 @@ func applyTelemetryRelayClasses(ov *telemetryOverview, classes map[string]string
 	}
 	for i := range ov.ActiveRelays {
 		ov.ActiveRelays[i].NodeClass = classes[ov.ActiveRelays[i].Name]
-	}
-	for i := range ov.SpeedTests {
-		ov.SpeedTests[i].NodeClass = classes[ov.SpeedTests[i].RelayID]
 	}
 }
 
@@ -906,15 +886,6 @@ func applyRelayDisplays(ov *telemetryOverview, displays map[string]relayDisplay)
 		}
 		if ov.ActiveRelays[i].NodeClass == "" {
 			ov.ActiveRelays[i].NodeClass = display.NodeClass
-		}
-	}
-	for i := range ov.SpeedTests {
-		display := displays[ov.SpeedTests[i].RelayID]
-		if display.Label != "" {
-			ov.SpeedTests[i].Label = display.Label
-		}
-		if ov.SpeedTests[i].NodeClass == "" {
-			ov.SpeedTests[i].NodeClass = display.NodeClass
 		}
 	}
 }

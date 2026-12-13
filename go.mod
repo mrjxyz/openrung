@@ -11,14 +11,15 @@ require (
 	github.com/hashicorp/yamux v0.1.2
 	github.com/jackc/pgx/v5 v5.9.2
 	github.com/muesli/termenv v0.16.0
-	github.com/openrung/openrung/brokerapi v0.11.0
+	github.com/openrung/openrung/brokerapi v0.13.0
 	github.com/openrung/openrung/connectcore v0.0.0
-	github.com/openrung/openrung/punchcore v0.1.0
-	github.com/openrung/openrung/wsscore v0.7.0
+	github.com/openrung/openrung/punchcore v0.2.0
+	github.com/openrung/openrung/wsscore v0.8.0
 	github.com/quic-go/quic-go v0.60.0
 	github.com/sagernet/sing v0.9.0-beta.2
 	github.com/sagernet/sing-box v1.14.0-beta.17
 	golang.org/x/sys v0.47.0
+	golang.org/x/term v0.45.0
 )
 
 replace github.com/openrung/openrung/brokerapi => ./brokerapi
@@ -209,7 +210,6 @@ require (
 	golang.org/x/net v0.57.0 // indirect
 	golang.org/x/oauth2 v0.36.0 // indirect
 	golang.org/x/sync v0.22.0 // indirect
-	golang.org/x/term v0.45.0 // indirect
 	golang.org/x/text v0.40.0 // indirect
 	golang.org/x/time v0.15.0 // indirect
 	golang.org/x/tools v0.47.0 // indirect

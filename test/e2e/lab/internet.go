@@ -31,15 +31,23 @@ import (
 // trusts this file sees a working HTTPS internet.
 const CAPath = RunDir + "/ca.pem"
 
+// AltHTTPPort is a second port on which the internet stand-in serves plain
+// HTTP, for a scenario that needs plain HTTP somewhere other than port 80.
+const AltHTTPPort = 8000
+
 // ServeInternet runs the lab's stand-in for the rest of the internet: an HTTP
-// and HTTPS server that answers for every hostname. It blocks until a
-// listener fails.
+// and HTTPS server that answers for every hostname, with plain HTTP on port
+// 80 and on AltHTTPPort. It blocks until a listener fails.
 //
 //	/ip             the caller's address as this server sees it (the exit IP)
 //	/bytes/<n>      n bytes of payload, for throughput checks
 //	/generate_204   an empty 204, the usual connectivity-check reply
 //	/api/v1/wss-bridge  on the WSS front host, a CDN edge for relay-f
 //	anything else   a short text page naming the requested host
+//
+// Every TLS ClientHello and every request is logged with the address it came
+// from, so a scenario can count what a backend received (see BackendSaw), and
+// a hostname can be made to misbehave towards one address (see BreakBackend).
 func ServeInternet(caPath string) error {
 	issuer, err := newCertIssuer()
 	if err != nil {
@@ -81,13 +89,21 @@ func ServeInternet(caPath string) error {
 	// The WSS front for relay-f (see wss.go).
 	mux.HandleFunc(wssbridge.BridgePath, serveFront(page))
 
-	failed := make(chan error, 2)
-	go func() { failed <- (&http.Server{Addr: ":80", Handler: mux}).ListenAndServe() }()
+	handler := backend(mux)
+	failed := make(chan error, 3)
+	for _, port := range []int{80, AltHTTPPort} {
+		go func() { failed <- (&http.Server{Addr: fmt.Sprintf(":%d", port), Handler: handler}).ListenAndServe() }()
+	}
 	go func() {
 		server := &http.Server{
-			Addr:      ":443",
-			Handler:   mux,
-			TLSConfig: &tls.Config{GetCertificate: issuer.certificate},
+			Addr:    ":443",
+			Handler: handler,
+			TLSConfig: &tls.Config{GetCertificate: func(hello *tls.ClientHelloInfo) (*tls.Certificate, error) {
+				if err := breakHandshake(hello); err != nil {
+					return nil, err
+				}
+				return issuer.certificate(hello)
+			}},
 		}
 		failed <- server.ListenAndServeTLS("", "")
 	}()
