@@ -167,24 +167,32 @@ type connection struct {
 	// the platform network tracker crosses an epoch boundary; capacity one,
 	// coalesced — the epoch counter carries what the wake cannot.
 	netNotify chan struct{}
+	// suspect carries the host's report that connections through the
+	// promoted run are failing (see SuspectTunnel) to that run's health
+	// loop; capacity one, coalesced.
+	suspect chan struct{}
 	// discoveryPrimary is the configured primary, retained even if a fallback
 	// wins. Written in connectFlow and read in reladder; touched only by the
 	// runConnect goroutine, not protected by mu.
 	discoveryPrimary string
 	// accessFront is the broker front per-user access requests go to (the
 	// discovery race winner, pinned for recovery and renewal), with its Azure
-	// TLS mode; accessUnsupported records a broker without the access
-	// endpoints for the rest of the session; lease describes the credentials
-	// of the last fetch (zero when it came from the public list). All are
-	// touched only by the runConnect goroutine (see access.go).
+	// TLS mode; accessUnsupported lists the brokers (accessTokenScopeFor
+	// values) that answered they have no access endpoints, which are not
+	// asked again for the rest of the session; lease describes the
+	// credentials of the last fetch (zero when it came from the public
+	// list). All are touched only by the runConnect goroutine (see access.go).
 	accessFront       string
 	accessAzureSNI    bool
-	accessUnsupported bool
+	accessUnsupported []string
 	lease             accessLease
 	// accessOutcome is how the access path went for the latest fetch (an
 	// access_outcome token, see access_outcome.go); empty until the fetch
-	// decided it. Touched only by the runConnect goroutine.
+	// decided it. exchange is that fetch's access exchange: its time budget,
+	// the fronts it asked and its first failure. Both are touched only by
+	// the runConnect goroutine.
 	accessOutcome string
+	exchange      accessExchange
 	// publicFallback is the public list the discovery race returned when
 	// per-user access then succeeded: the candidates tried after the leased
 	// ones fail (see runPublicFallback). Nil when no race ran.
@@ -622,6 +630,7 @@ type Engine struct {
 	checkNetworkAlive    func(ctx context.Context, fronts []string) bool
 	lookupGeo            func(ctx context.Context, httpClient *http.Client) map[string]string
 	healthTick           time.Duration      // 0 means HealthProbeInterval
+	suspectTick          time.Duration      // 0 means SuspectProbeInterval
 	heartbeatTick        time.Duration      // 0 means the randomized heartbeat cadence
 	wssTicketBudget      time.Duration      // 0 means wssTicketTotalDeadline
 	punchBreakerConfig   punchBreakerConfig // zero means the mobile constants
@@ -631,6 +640,9 @@ type Engine struct {
 	tunnelReadyLimit     time.Duration      // 0 means TunnelReadyTimeout
 	leaseClock           func() time.Time   // nil means the wall clock (lease renewal and token expiry)
 	leaseTimer           func(time.Duration) <-chan time.Time
+	accessBudget         time.Duration                         // 0 means accessBudget (the constant)
+	accessTryTimeout     time.Duration                         // 0 means accessTryTimeout (the constant)
+	accessFrontsFor      func(first accessFront) []accessFront // nil means accessFailoverFronts
 }
 
 func (s *Engine) tunnelReadyProbe() func(context.Context, int) error {
@@ -844,7 +856,7 @@ func (s *Engine) ConnectTarget(brokerURL string, target RelayTarget) error {
 	s.teardownExisting()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	conn := &connection{cancel: cancel, done: make(chan struct{}), netNotify: make(chan struct{}, 1)}
+	conn := &connection{cancel: cancel, done: make(chan struct{}), netNotify: make(chan struct{}, 1), suspect: make(chan struct{}, 1)}
 	conn.punchBreaker.config = s.punchBreakerConfig
 	s.mu.Lock()
 	s.conn = conn
@@ -1163,28 +1175,27 @@ func (s *Engine) fetchCandidates(ctx context.Context, conn *connection, brokerUR
 		limit = DirectoryRelayLimit
 	}
 	started := time.Now()
-	// Per-user access (access.go) goes to the front a discovery race already
-	// proved reachable: a recovery reuses the pinned front without racing,
-	// while a first connect races the public list as before and then asks the
-	// winner. The public answer stays the fallback either way.
+	// Per-user access (access.go) starts at the front a discovery race
+	// already proved reachable: a recovery starts at the pinned front without
+	// racing, while a first connect races the public list as before and then
+	// starts at the winner. From there the exchange fails over to the other
+	// fronts of the same broker, inside one time budget for the whole fetch.
+	// The public answer stays the fallback either way.
 	conn.lease = accessLease{}
 	conn.publicFallback = nil
 	conn.accessOutcome = ""
-	wantAccess := s.accessWanted(conn, target)
+	conn.exchange = accessExchange{remaining: s.accessBudgetLimit()}
+	wantAccess := s.accessWanted(target)
 	if !wantAccess {
-		switch {
-		case s.installationKey() == nil:
+		if s.installationKey() == nil {
 			conn.accessOutcome = accessOutcomeNoKey
-		case conn.accessUnsupported:
-			conn.accessOutcome = accessOutcomeUnsupported
-		default:
+		} else {
 			conn.accessOutcome = accessOutcomeNotRequested
 		}
 	}
-	triedFront := ""
-	if wantAccess && conn.accessFront != "" {
-		triedFront = conn.accessFront
-		fetch, ok, err := s.fetchAccess(ctx, conn, conn.accessFront, conn.accessAzureSNI, target)
+	pinned := accessFront{url: conn.accessFront, azureSNI: conn.accessAzureSNI}
+	if wantAccess && pinned.url != "" && !conn.accessUnsupportedAt(pinned) {
+		fetch, ok, err := s.fetchAccess(ctx, conn, pinned, target)
 		if err != nil {
 			return discovery.Fetch{}, 0, err
 		}
@@ -1206,9 +1217,20 @@ func (s *Engine) fetchCandidates(ctx context.Context, conn *connection, brokerUR
 	// All hosts follow the verified winner, including queued events and
 	// recovery fetches. In-flight uploads retain their captured endpoint.
 	_ = conn.mgr.SetBrokerFront(fetch.BrokerURL, fetch.AzureSNI)
-	if wantAccess && !conn.accessUnsupported && fetch.BrokerURL != triedFront {
-		conn.accessFront, conn.accessAzureSNI = fetch.BrokerURL, fetch.AzureSNI
-		access, ok, err := s.fetchAccess(ctx, conn, fetch.BrokerURL, fetch.AzureSNI, target)
+	// After a recovery's pinned exchange failed, the winner is asked only if
+	// that could change anything: its broker has not settled the answer (a
+	// different broker than the pinned one always gets its own exchange), and
+	// the winner has not been asked yet. A broker known to lack the access
+	// endpoints is not asked at all.
+	winner := accessFront{url: fetch.BrokerURL, azureSNI: fetch.AzureSNI}
+	switch {
+	case !wantAccess:
+	case conn.accessUnsupportedAt(winner):
+		if conn.accessOutcome == "" {
+			conn.accessOutcome = accessOutcomeUnsupported
+		}
+	case !conn.exchange.settledFor(winner) && !conn.exchange.asked(winner):
+		access, ok, err := s.fetchAccess(ctx, conn, winner, target)
 		if err != nil {
 			return discovery.Fetch{}, 0, err
 		}
@@ -1306,14 +1328,12 @@ func (s *Engine) attemptCandidate(ctx context.Context, conn *connection, cand br
 	if len(fronts) == 0 {
 		return nil, directErr
 	}
-	if s.tunMode() && s.Mobile == nil {
+	if s.tunMode() && s.Mobile == nil && !wssPinSupported {
 		// The WSS bridge dials the CDN front from this process, and a full-device
-		// TUN captures that connection into the very tunnel the bridge carries —
-		// sing-box would route it back to the loopback bridge, which would dial
-		// the front again. Only the relay's own IP (and a punched peer) can be
-		// excluded from the routes; a CDN's addresses cannot. Stay on the direct
-		// failure instead of building that loop.
-		s.appendLog(fmt.Sprintf("relay %s has WSS fronts, but TUN mode cannot use them (the front connection would route back into the tunnel)", cand.ID))
+		// TUN would capture that connection into the very tunnel the bridge
+		// carries. Where the socket cannot be pinned to its interface (see
+		// wsspin.go), stay on the direct failure instead of building that loop.
+		s.appendLog(fmt.Sprintf("relay %s has WSS fronts, but TUN mode cannot use them on this system (the front connection would route back into the tunnel)", cand.ID))
 		return nil, directErr
 	}
 
@@ -1339,6 +1359,15 @@ func (s *Engine) attemptCandidate(ctx context.Context, conn *connection, cand br
 			return nil, ctx.Err()
 		}
 		if _, local := localCandidateErrorStage(err); local {
+			if s.wssDialControl() != nil && isSocketProtectionFailure(err) {
+				// Desktop has no protector, so the refusal is the TUN's
+				// interface pin (wsspin.go): a limit of this system that every
+				// front would meet, not a fault of the front. Keep the direct
+				// failure and let the ladder go on, as where pinning is not
+				// supported; only a refused protector stops it.
+				s.appendLog(fmt.Sprintf("relay %s has WSS fronts, but the front connection could not be bound to its network interface: %v", cand.ID, err))
+				return nil, markRelayFailureRecorded(directErr)
+			}
 			return nil, err
 		}
 		lastErr = err
@@ -1711,6 +1740,13 @@ func (s *Engine) promote(ctx context.Context, conn *connection, res *candidateRe
 	// pending and retires or health-checks the fresh session — its sockets
 	// may be bound to the network that just died.
 	conn.handledNetEpoch = res.netEpoch
+	// A suspicion is about the run that was promoted when the host raised
+	// it. One the last run's health loop never took says nothing about this
+	// run.
+	select {
+	case <-conn.suspect:
+	default:
+	}
 	s.markConnectedLocked(label, recent)
 	s.mu.Unlock()
 

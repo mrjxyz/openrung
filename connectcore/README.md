@@ -9,8 +9,9 @@ The module root is the connection engine: the connect state machine, candidate
 ladder and client-side ranking, address-family fallback (a relay an access
 answer names by IPv6 is dialled at its public IPv4 endpoint when IPv6 is
 unavailable or does not answer, see `family.go`), relay-local WSS front fallback, the punch
-attempt policy, mid-session health monitoring and failover, the directory
-cache, and the internet/readiness probes. Its subpackages carry the rest of
+attempt policy, per-user relay access with failover across the broker's fronts
+inside one time budget (`access.go`), mid-session health monitoring and
+failover, the directory cache, and the internet/readiness probes. Its subpackages carry the rest of
 the client policy layer:
 
 - `client` — the sing-box config builder (TUN and proxy inbounds, mobile's
@@ -69,6 +70,14 @@ A dial through a core can succeed before the relay has been contacted, so a
 under the probe's own deadlines, is what decides a candidate. A failed probe
 is staged like the loopback one, so WSS fallback and the ladder behave the
 same with either kind of runtime.
+
+A host that carries its own connections sees a relay stop answering before
+the health sweeps, `HealthProbeInterval` apart, add up to a verdict. It
+reports that with `Engine.SuspectTunnel`: the engine sweeps at once and then
+`SuspectProbeInterval` apart until a sweep passes or `HealthFailureThreshold`
+is reached. The threshold and the network-alive gate decide as they always
+do, so the report alone never retires a relay, and a local outage puts the
+sweeps back on the regular interval.
 
 A `SpecRuntime` is proxy mode only: a connect in TUN mode fails at the
 `tunnel_runtime` stage before anything is dialed, and split-tunnel rules do
