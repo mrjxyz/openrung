@@ -3,6 +3,7 @@ module openrung/desktop
 go 1.25.5
 
 require (
+	github.com/openrung/openrung-mobile-app/android/punchbridge/uiupdate v0.0.0
 	github.com/openrung/openrung/brokerapi v0.13.1
 	github.com/openrung/openrung/connectcore v0.0.0
 	github.com/wailsapp/wails/v2 v2.12.0
@@ -92,7 +93,7 @@ require (
 	github.com/miekg/dns v1.1.72 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/openai/openai-go/v3 v3.26.0 // indirect
-	github.com/openrung/openrung/punchcore v0.2.0 // indirect
+	github.com/openrung/openrung/punchcore v0.2.1 // indirect
 	github.com/openrung/openrung/wsscore v0.9.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.26 // indirect
 	github.com/pion/dtls/v3 v3.1.5 // indirect
@@ -221,3 +222,5 @@ replace github.com/openrung/openrung/punchcore => ../punchcore
 replace github.com/openrung/openrung/wsscore => ../wsscore
 
 replace github.com/sagernet/sing-box => github.com/openrung/sing-box v1.14.0-beta.17.openrung.1
+
+replace github.com/openrung/openrung-mobile-app/android/punchbridge/uiupdate => ./mobile-app/android/punchbridge/uiupdate

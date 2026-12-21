@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"openrung/internal/relay"
@@ -47,7 +50,7 @@ const descriptorColumns = `
 	identity_public_key,
 	lease_token,
 	wss_fronts,
-	lease_capable,
+	lease_sync,
 	reachable,
 	reachability_checked_at,
 	operator_contact,
@@ -57,6 +60,23 @@ const descriptorColumns = `
 `
 
 const postgresOperationTimeout = 5 * time.Second
+
+const (
+	// relayTelemetryFlushInterval is how often buffered relay session and
+	// metric writes reach Postgres. The ranking reads them over windows of
+	// minutes, so a couple of seconds of lag does not move it.
+	relayTelemetryFlushInterval = 2 * time.Second
+
+	relayTelemetryFlushTimeout = 15 * time.Second
+
+	// relayTelemetryFlushChunk bounds the statements of one pipelined batch,
+	// which Postgres runs as one transaction.
+	relayTelemetryFlushChunk = 500
+
+	// maxPendingRelayTelemetry bounds the writes buffered while Postgres is
+	// unreachable; the oldest are dropped beyond it.
+	maxPendingRelayTelemetry = 20000
+)
 
 // relaySessionPruneBatch caps the sessions one Prune deletes, so a backlog
 // drains over successive passes instead of outrunning the operation timeout.
@@ -221,8 +241,39 @@ CREATE TABLE IF NOT EXISTS user_enrollment_counters (
 	PRIMARY KEY (source_key, window_name)
 );
 
+-- lease_sync is the lease sync protocol version a registration declared and
+-- the broker accepted (0: not lease-capable). It replaced lease_capable, the
+-- retired first protocol's flag, which this schema drops. A broker that
+-- predates lease_sync re-creates lease_capable when it starts, so finding the
+-- column means such a broker has run against this database — the first
+-- upgrade, or a re-upgrade after a rollback — and no capability it recorded
+-- can be trusted: a row under lease_capable, a row whose lease_sync survived
+-- a re-registration by that broker (it rewrites the lease token and never
+-- touches lease_sync), and a row it inserted for a relay that speaks
+-- lease_sync, which looks like one without any capability (it never names
+-- lease_sync, so the row takes the default). So every identity-bearing direct
+-- registration loses its lease token and its lease_sync: the relay's next
+-- heartbeat fails and it registers again in place, negotiating the capability
+-- afresh. A relay that speaks lease_sync gets it back, and one that does not
+-- removes the leases it installed instead of polling on with them.
+-- Identityless and hub-published registrations negotiate no capability and
+-- are left alone.
 ALTER TABLE relay_descriptors
-	ADD COLUMN IF NOT EXISTS lease_capable boolean NOT NULL DEFAULT false;
+	ADD COLUMN IF NOT EXISTS lease_sync integer NOT NULL DEFAULT 0;
+
+DO $$
+BEGIN
+	IF EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema()
+			AND table_name = 'relay_descriptors' AND column_name = 'lease_capable'
+	) THEN
+		UPDATE relay_descriptors SET lease_token = '', lease_sync = 0
+		WHERE lease_capable OR lease_sync <> 0
+			OR (identity_public_key <> '' AND transport = 'direct');
+		ALTER TABLE relay_descriptors DROP COLUMN lease_capable;
+	END IF;
+END $$;
 
 ALTER TABLE relay_descriptors
 	ADD COLUMN IF NOT EXISTS reachable boolean NOT NULL DEFAULT false;
@@ -281,6 +332,27 @@ CREATE TABLE IF NOT EXISTS relay_lease_state (
 
 type PostgresStore struct {
 	pool *pgxpool.Pool
+
+	// classes caches the attested class of live relays for telemetry
+	// ingestion (see RelayNodeClasses).
+	classes *relayClassCache
+
+	// pendingTelemetry buffers relay session and metric writes between
+	// flushes (see RecordRelayTelemetry). telemetryFlushMu serialises
+	// flushes so two cannot reorder the buffer.
+	telemetryMu      sync.Mutex
+	pendingTelemetry relayTelemetryOps
+	telemetryFlushMu sync.Mutex
+
+	// background covers the flush loop and the lease index build; Close
+	// cancels it and waits for both.
+	background       context.Context
+	cancelBackground context.CancelFunc
+	flushDone        chan struct{}
+	// leaseIndexDone is closed once the lease expiry index build has ended,
+	// whether or not it succeeded.
+	leaseIndexDone chan struct{}
+	closeOnce      sync.Once
 }
 
 func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, error) {
@@ -291,7 +363,12 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 	if err != nil {
 		return nil, fmt.Errorf("open relay database: %w", err)
 	}
-	store := &PostgresStore{pool: pool}
+	store := &PostgresStore{
+		pool:           pool,
+		classes:        newRelayClassCache(relayClassCacheTTL, relayClassCacheMaxEntries),
+		flushDone:      make(chan struct{}),
+		leaseIndexDone: make(chan struct{}),
+	}
 	if err := store.Ping(ctx); err != nil {
 		pool.Close()
 		return nil, err
@@ -300,6 +377,16 @@ func NewPostgresStore(ctx context.Context, databaseURL string) (*PostgresStore, 
 		pool.Close()
 		return nil, err
 	}
+	store.background, store.cancelBackground = context.WithCancel(context.Background())
+	go store.relayTelemetryFlushLoop(relayTelemetryFlushInterval)
+	// The index is built off the startup path: on a large table the build
+	// takes minutes, and the store works without it.
+	go func() {
+		defer close(store.leaseIndexDone)
+		if err := store.ensureLeaseExpiryIndex(store.background); err != nil && store.background.Err() == nil {
+			slog.Error("could not build lease expiry index", "index", leaseExpiryIndex, "error", err)
+		}
+	}()
 	return store, nil
 }
 
@@ -336,7 +423,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		ID:                id,
 		IdentityPublicKey: req.IdentityPublicKey,
 		LeaseToken:        leaseToken,
-		LeaseCapable:      req.AccessLeases && identityKey != nil,
+		LeaseCapable:      req.LeaseSync == relay.LeaseSyncVersion && identityKey != nil,
 		Label:             req.Label,
 		OperatorContact:   req.OperatorContact,
 		NodeClass:         normalizeNodeClass(req.NodeClass),
@@ -380,26 +467,18 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 	// registration is a new incarnation of the endpoint, and the handler
 	// probes it afresh before anything reads the row.
 	//
-	// The DO UPDATE WHERE guards a LIVE foundation endpoint: a foundation row
-	// may only be overwritten by another foundation-class registration.
-	// public_host:public_port is client-supplied and foundation endpoints are
-	// public in the signed list, so without this guard an anonymous
-	// registration could seize a foundation relay's row (new id, attacker's
-	// keys, downgraded class) and knock the real relay into a re-registration
-	// race. The handler already gates node_class=foundation behind the
-	// foundation token, so "EXCLUDED.node_class = foundation" can only be true
-	// for a token-authorized caller. The expires_at disjunct keeps this to
-	// live rows — an already-expired foundation row (not yet pruned) is
-	// reclaimable, matching the in-memory Store's ExpiresAt.After(now) guard.
-	// A suppressed update returns no row (pgx.ErrNoRows), which we map to
-	// ErrNodeClassForbidden.
+	// Check ownership in the upsert so concurrent registrations cannot both
+	// claim a live endpoint. A volunteer can refresh its own stable ID or
+	// replace a legacy volunteer. A scoped hub may reuse only a tunnel
+	// endpoint. Foundation registrations can replace either class, and
+	// expired endpoints are free for reuse.
 	//
 	// Identity registrations run inside a transaction so a relay moving to a
 	// new endpoint atomically abandons its old row: the id is the PRIMARY KEY,
 	// so without the DELETE the insert at the new endpoint would collide with
 	// the relay's own previous row. The DELETE can only ever remove rows owned
 	// by this identity (the id is derived from the key the registrant just
-	// proved possession of), and a rollback — e.g. the foundation-endpoint
+	// proved possession of), and a rollback — e.g. the endpoint
 	// guard suppressing the upsert — preserves the old row untouched.
 	querier := pgxQuerier(s.pool)
 	if identityKey != nil {
@@ -411,7 +490,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		// A stable identity re-registering from a new endpoint abandons its old
 		// row. Tunnel relays hit this on most reconnects (the hub round-robins
 		// their public port), and the upsert below can still be refused and
-		// rolled back by the foundation-endpoint guard, so this is deliberately
+		// rolled back by the endpoint guard, so this is deliberately
 		// silent — logging here would be both noisy and, on a rollback, false.
 		if _, err := tx.Exec(ctx, `
 			DELETE FROM relay_descriptors
@@ -449,7 +528,7 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 			identity_public_key,
 			lease_token,
 			wss_fronts,
-			lease_capable,
+			lease_sync,
 			operator_contact,
 			access_host
 		) VALUES (
@@ -486,16 +565,21 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 			identity_public_key = EXCLUDED.identity_public_key,
 			lease_token = EXCLUDED.lease_token,
 			wss_fronts = EXCLUDED.wss_fronts,
-			lease_capable = EXCLUDED.lease_capable,
+			lease_sync = EXCLUDED.lease_sync,
 			operator_contact = EXCLUDED.operator_contact,
 			access_host = EXCLUDED.access_host,
 			reachable = false,
 			reachability_checked_at = NULL,
 			access_reachable = false,
 			access_reachability_checked_at = NULL
-		WHERE relay_descriptors.node_class <> $27
-			OR EXCLUDED.node_class = $27
+		WHERE EXCLUDED.node_class = $27
 			OR relay_descriptors.expires_at <= EXCLUDED.registered_at
+			OR (relay_descriptors.node_class <> $27 AND
+				CASE WHEN $31::boolean THEN
+					relay_descriptors.transport = 'tunnel' AND EXCLUDED.transport = 'tunnel'
+				ELSE
+					relay_descriptors.identity_public_key = '' OR relay_descriptors.id = EXCLUDED.id
+				END)
 		RETURNING `+descriptorColumns,
 		desc.ID,
 		desc.PublicHost,
@@ -524,14 +608,13 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 		desc.LeaseToken,
 		wssFrontsJSON,
 		relay.NodeClassFoundation,
-		desc.LeaseCapable,
+		leaseSyncColumn(desc.LeaseCapable),
 		desc.OperatorContact,
 		desc.AccessHost,
+		req.HubAuthorized,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
-		// The upsert matched an existing row but the WHERE suppressed the
-		// update: the endpoint is held by a foundation relay and this
-		// (non-foundation) registration may not take it over.
+		// The endpoint guard suppressed the update.
 		return relay.Descriptor{}, ErrNodeClassForbidden
 	}
 	if err != nil {
@@ -554,6 +637,9 @@ func (s *PostgresStore) Register(req relay.RegisterRequest, now time.Time, ttl t
 			return relay.Descriptor{}, fmt.Errorf("commit relay registration: %w", err)
 		}
 	}
+	// The upsert may have changed this relay's class, moved its ID to a new
+	// endpoint, or replaced the descriptor another ID held.
+	s.classes.reset()
 	return desc, nil
 }
 
@@ -564,9 +650,33 @@ type pgxQuerier interface {
 	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 }
 
-func (s *PostgresStore) Heartbeat(id, leaseToken, maxClass, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error) {
+func (s *PostgresStore) Heartbeat(id, leaseToken string, auth registrationAuth, clientID string, now time.Time, ttl time.Duration) (relay.Descriptor, error) {
 	ctx, cancel := postgresOperationContext()
 	defer cancel()
+
+	// Check pre-existing direct leases with the same host matching rules as
+	// registration. Pin the checked endpoint in the UPDATE in case the relay
+	// re-registers on a different endpoint between the two statements.
+	host, first, last := auth.host, auth.first, auth.last
+	if auth.transport == relay.TransportDirect {
+		var class string
+		err := s.pool.QueryRow(ctx, `
+			SELECT public_host, public_port, node_class FROM relay_descriptors WHERE id = $1`,
+			id).Scan(&host, &first, &class)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return relay.Descriptor{}, ErrRelayNotFound
+		}
+		if err != nil {
+			return relay.Descriptor{}, err
+		}
+		if class == relay.NodeClassFoundation && auth.maxClass != relay.NodeClassFoundation {
+			return relay.Descriptor{}, ErrNodeClassForbidden
+		}
+		if !auth.allows(relay.TransportDirect, host, first) {
+			return relay.Descriptor{}, ErrRelayNotFound
+		}
+		last = first
+	}
 
 	// The class guard lives inside the UPDATE's WHERE so an unauthorized
 	// heartbeat never extends the lease, not even transiently. The credential
@@ -580,25 +690,27 @@ func (s *PostgresStore) Heartbeat(id, leaseToken, maxClass, clientID string, now
 		WHERE id = $1
 			AND (identity_public_key = '' OR (lease_token <> '' AND lease_token = $2))
 			AND (node_class <> $5 OR $6)
+			AND ($8 = '' OR transport = $8)
+			AND ($8 = '' OR (public_host = $9 AND public_port BETWEEN $10 AND $11))
 		RETURNING `+descriptorColumns,
 		id,
 		leaseToken,
 		now,
 		now.Add(ttl),
 		relay.NodeClassFoundation,
-		maxClass == relay.NodeClassFoundation,
+		auth.maxClass == relay.NodeClassFoundation,
 		clientID,
+		auth.transport, host, first, last,
 	))
 	if errors.Is(err, pgx.ErrNoRows) {
-		// No row updated: either the relay is gone or the guard blocked a
-		// foundation row. Distinguish so the handler can answer 403 vs 404
-		// (the 404 drives client re-registration and must stay accurate).
+		// A disallowed foundation renewal returns 403. Other misses, including
+		// endpoints outside the caller's scope, return 404 for re-registration.
 		return relay.Descriptor{}, heartbeatMissError(
 			s.pool.QueryRow(ctx, `
 				SELECT EXISTS (SELECT 1 FROM relay_descriptors WHERE id = $1),
 					EXISTS (SELECT 1 FROM relay_descriptors WHERE id = $1 AND node_class = $2)`,
 				id, relay.NodeClassFoundation),
-			maxClass,
+			auth.maxClass,
 		)
 	}
 	return desc, err
@@ -723,29 +835,38 @@ func (s *PostgresStore) RelayByID(id string, now time.Time) (relay.Descriptor, e
 	return desc, err
 }
 
+// RelayNodeClasses answers from the class cache where it can and reads the
+// rest from the descriptors. The result is the same either way: an ID maps to
+// a class only while its lease is live at now (see relayClassCache).
 func (s *PostgresStore) RelayNodeClasses(parent context.Context, ids []string, now time.Time) (map[string]string, error) {
 	classes := make(map[string]string, len(ids))
 	if len(ids) == 0 {
+		return classes, nil
+	}
+	missing, generation := s.classes.lookup(ids, now, classes)
+	if len(missing) == 0 {
 		return classes, nil
 	}
 
 	ctx, cancel := context.WithTimeout(parent, postgresOperationTimeout)
 	defer cancel()
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, node_class
+		SELECT id, node_class, expires_at
 		FROM relay_descriptors
 		WHERE id = ANY($1) AND expires_at > $2
-	`, ids, now)
+	`, missing, now)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var id, nodeClass string
-		if err := rows.Scan(&id, &nodeClass); err != nil {
+		var expiresAt time.Time
+		if err := rows.Scan(&id, &nodeClass, &expiresAt); err != nil {
 			return nil, err
 		}
 		classes[id] = nodeClass
+		s.classes.store(id, nodeClass, expiresAt, now, generation)
 	}
 	return classes, rows.Err()
 }
@@ -818,19 +939,165 @@ func (s *PostgresStore) Prune(now time.Time) ([]relay.Descriptor, error) {
 	return expired, nil
 }
 
-// RecordRelayTelemetry stores the ranking-relevant events of one upload as a
-// single pipelined batch: one round trip, run by Postgres as one implicit
-// transaction, so an upload is still all-or-nothing. Uploads without such
-// events (most of them) never touch the database.
-func (s *PostgresStore) RecordRelayTelemetry(ctx context.Context, records []TelemetryRecord, now time.Time) error {
-	batch := &pgx.Batch{}
+// RecordRelayTelemetry buffers the ranking-relevant events of one upload;
+// the flush loop writes the buffer every relayTelemetryFlushInterval as one
+// pipelined batch. An upload therefore never waits on Postgres, and a write
+// that fails is retried by the next flush instead of failing the upload. A
+// connected client sends a heartbeat a minute, so writing each one in its own
+// transaction made the commit rate track the number of connected clients.
+//
+// The statements carry their own event times and merge by them, so the order
+// in which buffered writes for one session reach Postgres does not matter.
+func (s *PostgresStore) RecordRelayTelemetry(_ context.Context, records []TelemetryRecord, now time.Time) error {
+	var ops relayTelemetryOps
 	for _, record := range records {
-		queueRelayTelemetry(batch, record, now)
+		queueRelayTelemetry(&ops, record, now)
 	}
-	if batch.Len() == 0 {
+	if len(ops) == 0 {
 		return nil
 	}
-	return s.pool.SendBatch(ctx, batch).Close()
+	s.telemetryMu.Lock()
+	s.pendingTelemetry = append(s.pendingTelemetry, ops...)
+	dropped := s.dropOldestPendingTelemetryLocked()
+	s.telemetryMu.Unlock()
+	if dropped > 0 {
+		slog.Warn("dropped buffered relay telemetry writes over pending cap", "dropped", dropped)
+	}
+	return nil
+}
+
+// relayTelemetryOp is one buffered relay_sessions or relay_metrics statement.
+type relayTelemetryOp struct {
+	sql  string
+	args []any
+}
+
+type relayTelemetryOps []relayTelemetryOp
+
+func (o *relayTelemetryOps) Queue(sql string, args ...any) {
+	*o = append(*o, relayTelemetryOp{sql: sql, args: args})
+}
+
+func (s *PostgresStore) dropOldestPendingTelemetryLocked() int {
+	drop := len(s.pendingTelemetry) - maxPendingRelayTelemetry
+	if drop <= 0 {
+		return 0
+	}
+	// Reslice instead of copying the survivors: this runs on every upload
+	// while the buffer is full. Clearing the dropped entries releases their
+	// arguments; append moves the buffer to a fresh array once this one's
+	// capacity is used up.
+	clear(s.pendingTelemetry[:drop])
+	s.pendingTelemetry = s.pendingTelemetry[drop:]
+	return drop
+}
+
+func (s *PostgresStore) relayTelemetryFlushLoop(interval time.Duration) {
+	defer close(s.flushDone)
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ticker.C:
+			if err := s.flushRelayTelemetry(); err != nil {
+				slog.Error("could not flush relay telemetry to postgres", "error", err)
+			}
+		case <-s.background.Done():
+			return
+		}
+	}
+}
+
+// flushRelayTelemetry writes the buffered statements in chunks, each a
+// pipelined batch that Postgres runs as one transaction. When a chunk cannot
+// be written, it and everything after it go back to the front of the buffer
+// for the next flush; the chunks before it stay written.
+func (s *PostgresStore) flushRelayTelemetry() error {
+	s.telemetryFlushMu.Lock()
+	defer s.telemetryFlushMu.Unlock()
+
+	s.telemetryMu.Lock()
+	ops := s.pendingTelemetry
+	s.pendingTelemetry = nil
+	s.telemetryMu.Unlock()
+	if len(ops) == 0 {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), relayTelemetryFlushTimeout)
+	defer cancel()
+	for start := 0; start < len(ops); {
+		end := min(start+relayTelemetryFlushChunk, len(ops))
+		batch := &pgx.Batch{}
+		for _, op := range ops[start:end] {
+			batch.Queue(op.sql, op.args...)
+		}
+		err := s.pool.SendBatch(ctx, batch).Close()
+		// settled is where the statements still to be written begin.
+		settled := start
+		if unstorableRelayTelemetry(err) {
+			// One statement Postgres will never accept fails its whole chunk on
+			// every retry and would hold back every write queued behind it.
+			var done int
+			done, err = s.writeRelayTelemetrySingly(ctx, ops[start:end])
+			settled += done
+		}
+		if err != nil {
+			s.telemetryMu.Lock()
+			s.pendingTelemetry = append(ops[settled:len(ops):len(ops)], s.pendingTelemetry...)
+			dropped := s.dropOldestPendingTelemetryLocked()
+			s.telemetryMu.Unlock()
+			if dropped > 0 {
+				slog.Warn("dropped buffered relay telemetry writes over pending cap", "dropped", dropped)
+			}
+			return fmt.Errorf("write relay telemetry: %w", err)
+		}
+		start = end
+	}
+	return nil
+}
+
+// writeRelayTelemetrySingly runs a chunk one statement at a time, discarding
+// the statements Postgres rejects as unstorable. It returns how many leading
+// statements are settled (written or discarded) and the error that stopped
+// it, if any.
+func (s *PostgresStore) writeRelayTelemetrySingly(ctx context.Context, ops relayTelemetryOps) (int, error) {
+	discarded := 0
+	var firstErr error
+	// Deferred so the discards are reported when a later statement stops the
+	// loop early, too: they are gone either way.
+	defer func() {
+		if discarded > 0 {
+			slog.Warn("discarded relay telemetry writes postgres cannot store", "discarded", discarded, "error", firstErr)
+		}
+	}()
+	for i, op := range ops {
+		_, err := s.pool.Exec(ctx, op.sql, op.args...)
+		switch {
+		case err == nil:
+		case unstorableRelayTelemetry(err):
+			discarded++
+			if firstErr == nil {
+				firstErr = err
+			}
+		default:
+			return i, err
+		}
+	}
+	return len(ops), nil
+}
+
+// unstorableRelayTelemetry reports whether err is Postgres rejecting a
+// statement's data (SQLSTATE class 22, data exception, or 23, integrity
+// constraint violation): retrying the same statement can never succeed.
+// Everything else (an unreachable server, a cancelled or deadlocked
+// transaction) is worth retrying.
+func unstorableRelayTelemetry(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+	return strings.HasPrefix(pgErr.Code, "22") || strings.HasPrefix(pgErr.Code, "23")
 }
 
 func (s *PostgresStore) RelayRankingWeights(parent context.Context) (map[string]float64, error) {
@@ -924,9 +1191,21 @@ func (s *PostgresStore) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Close stops the background work, writes what is still buffered and closes
+// the pool. An index build still running is cancelled; the next start
+// replaces the invalid index it leaves (see ensureConcurrentIndex).
 func (s *PostgresStore) Close() error {
-	s.pool.Close()
-	return nil
+	var err error
+	s.closeOnce.Do(func() {
+		s.cancelBackground()
+		<-s.flushDone
+		<-s.leaseIndexDone
+		if err = s.flushRelayTelemetry(); err != nil {
+			slog.Error("could not flush relay telemetry at shutdown", "error", err)
+		}
+		s.pool.Close()
+	})
+	return err
 }
 
 func (s *PostgresStore) migrate(ctx context.Context) error {
@@ -1019,7 +1298,7 @@ func (s *PostgresStore) metricSnapshots(ctx context.Context, now time.Time) (map
 	return snapshots, weights, metricRows.Err()
 }
 
-func queueRelayTelemetry(batch *pgx.Batch, record TelemetryRecord, now time.Time) {
+func queueRelayTelemetry(batch *relayTelemetryOps, record TelemetryRecord, now time.Time) {
 	event := record.Event
 	observedAt := record.ReceivedAt
 	if observedAt.IsZero() {
@@ -1038,8 +1317,16 @@ func queueRelayTelemetry(batch *pgx.Batch, record TelemetryRecord, now time.Time
 			INSERT INTO relay_sessions (session_id, client_id, relay_id, last_heartbeat_at, terminal_at, updated_at)
 			VALUES ($1, $2, $3, $4, NULL, $5)
 			ON CONFLICT (session_id) DO UPDATE SET
-				client_id = EXCLUDED.client_id,
-				relay_id = EXCLUDED.relay_id,
+				-- The session belongs to the relay and client of its latest
+				-- heartbeat; one that is written late does not take it back.
+				client_id = CASE
+					WHEN EXCLUDED.last_heartbeat_at >= relay_sessions.last_heartbeat_at THEN EXCLUDED.client_id
+					ELSE relay_sessions.client_id
+				END,
+				relay_id = CASE
+					WHEN EXCLUDED.last_heartbeat_at >= relay_sessions.last_heartbeat_at THEN EXCLUDED.relay_id
+					ELSE relay_sessions.relay_id
+				END,
 				last_heartbeat_at = GREATEST(relay_sessions.last_heartbeat_at, EXCLUDED.last_heartbeat_at),
 				terminal_at = CASE
 					WHEN relay_sessions.terminal_at IS NOT NULL
@@ -1062,7 +1349,7 @@ func queueRelayTelemetry(batch *pgx.Batch, record TelemetryRecord, now time.Time
 	}
 }
 
-func queueMetric(batch *pgx.Batch, eventID, relayID string, observedAt time.Time, success, failure bool, measurements map[string]int64) {
+func queueMetric(batch *relayTelemetryOps, eventID, relayID string, observedAt time.Time, success, failure bool, measurements map[string]int64) {
 	successCount, failureCount := 0, 0
 	if success {
 		successCount = 1
@@ -1095,20 +1382,37 @@ func queueMetric(batch *pgx.Batch, eventID, relayID string, observedAt time.Time
 	)
 }
 
-func queueSessionTerminal(batch *pgx.Batch, event TelemetryEvent, observedAt, now time.Time) {
+// relaySessionTerminalGuard is the condition under which a terminal event
+// changes a session that already has a row: the event is no older than the
+// session's latest heartbeat and no older than a terminal already stored.
+//
+// A terminal event from before the latest heartbeat changes nothing: applied
+// in event order, that heartbeat would have cleared it (see the heartbeat
+// upsert), so the session stays live on the heartbeat's relay. One from
+// before a stored terminal changes nothing either, so the session keeps the
+// time, relay and client of its latest terminal event.
+const relaySessionTerminalGuard = `EXCLUDED.terminal_at >= relay_sessions.last_heartbeat_at
+				AND (relay_sessions.terminal_at IS NULL
+					OR EXCLUDED.terminal_at >= relay_sessions.terminal_at)`
+
+func queueSessionTerminal(batch *relayTelemetryOps, event TelemetryEvent, observedAt, now time.Time) {
 	if event.SessionID == "" {
 		return
 	}
 	if event.RelayID == "" {
+		// The session may have no row yet: its heartbeats can still be
+		// waiting in a buffer. The terminal event is stored regardless, so a
+		// heartbeat from before it that is written afterwards finds it and
+		// does not bring the session back. An existing row keeps its relay
+		// and client.
 		batch.Queue(`
-			UPDATE relay_sessions
-			SET terminal_at = CASE
-					WHEN terminal_at IS NULL OR terminal_at < $2 THEN $2
-					ELSE terminal_at
-				END,
-				updated_at = $3
-			WHERE session_id = $1
-		`, event.SessionID, observedAt, now)
+			INSERT INTO relay_sessions (session_id, client_id, relay_id, last_heartbeat_at, terminal_at, updated_at)
+			VALUES ($1, $2, '', $3, $3, $4)
+			ON CONFLICT (session_id) DO UPDATE SET
+				terminal_at = EXCLUDED.terminal_at,
+				updated_at = EXCLUDED.updated_at
+			WHERE `+relaySessionTerminalGuard+`
+		`, event.SessionID, event.ClientID, observedAt, now)
 		return
 	}
 
@@ -1118,18 +1422,16 @@ func queueSessionTerminal(batch *pgx.Batch, event TelemetryEvent, observedAt, no
 		ON CONFLICT (session_id) DO UPDATE SET
 			client_id = CASE WHEN EXCLUDED.client_id = '' THEN relay_sessions.client_id ELSE EXCLUDED.client_id END,
 			relay_id = CASE WHEN EXCLUDED.relay_id = '' THEN relay_sessions.relay_id ELSE EXCLUDED.relay_id END,
-			terminal_at = CASE
-				WHEN relay_sessions.terminal_at IS NULL OR relay_sessions.terminal_at < EXCLUDED.terminal_at
-				THEN EXCLUDED.terminal_at
-				ELSE relay_sessions.terminal_at
-			END,
+			terminal_at = EXCLUDED.terminal_at,
 			updated_at = EXCLUDED.updated_at
+		WHERE `+relaySessionTerminalGuard+`
 	`, event.SessionID, event.ClientID, event.RelayID, observedAt, now)
 }
 
 func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 	var desc relay.Descriptor
 	var wssFrontsJSON []byte
+	var leaseSync int
 	var reachabilityCheckedAt, accessReachabilityCheckedAt sql.NullTime
 	err := row.Scan(
 		&desc.ID,
@@ -1163,7 +1465,7 @@ func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 		&desc.IdentityPublicKey,
 		&desc.LeaseToken,
 		&wssFrontsJSON,
-		&desc.LeaseCapable,
+		&leaseSync,
 		&desc.Reachable,
 		&reachabilityCheckedAt,
 		&desc.OperatorContact,
@@ -1174,6 +1476,9 @@ func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 	if err != nil {
 		return relay.Descriptor{}, err
 	}
+	// Only the protocol this broker serves makes a registration
+	// lease-capable; a row another version recorded stays without it.
+	desc.LeaseCapable = leaseSync == relay.LeaseSyncVersion
 	if reachabilityCheckedAt.Valid {
 		desc.ReachabilityCheckedAt = reachabilityCheckedAt.Time
 	}
@@ -1186,6 +1491,14 @@ func scanDescriptor(row pgx.Row) (relay.Descriptor, error) {
 		}
 	}
 	return desc, nil
+}
+
+// leaseSyncColumn is the lease_sync value recorded for a registration.
+func leaseSyncColumn(capable bool) int {
+	if capable {
+		return relay.LeaseSyncVersion
+	}
+	return 0
 }
 
 func positiveInt64(value int64) any {

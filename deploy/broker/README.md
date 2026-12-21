@@ -73,6 +73,29 @@ OPENRUNG_ALLOW_ANONYMOUS_REGISTRATION=true`. Because the broker fails closed at
 startup, a redeploy that forgets an inline `-e` flag crash-loops; keeping the
 opt-in in the env file means it travels with every `--env-file` recreate.
 
+To restrict tunnel registration and heartbeats, set `OPENRUNG_HUB_REGISTRATIONS`
+on the broker. Each comma-separated entry assigns one unique secret to an
+exact public host and an inclusive port range. For example, two hubs can use
+the same port range on different hosts.
+
+```dotenv
+OPENRUNG_HUB_REGISTRATIONS=hub-a.example.com:20000-20100=<token-a>,hub-b.example.com:20000-20100=<token-b>
+```
+
+Generate each secret independently with `openssl rand -hex 32`. Match the
+hub's `OPENRUNG_HUB_PUBLIC_HOST` spelling and `OPENRUNG_HUB_PORT_RANGE`.
+Bracket IPv6 literals in this list. The broker rejects overlapping ranges
+on one host, duplicate secrets and reuse of other broker credentials.
+Keep direct relays, including Foundation relays, outside the configured
+host and port ranges. Each range is reserved for its assigned hub.
+Existing direct leases in a reserved range expire without renewal.
+
+Upgrade both components before enabling the list. Configure each hub with
+only its own `OPENRUNG_HUB_REGISTRATION_TOKEN` and an HTTPS broker URL.
+Coordinate the switch across all hubs. An empty list keeps shared or
+anonymous registration and requires lease expiry before a different
+identity can reuse a live identity-bound tunnel endpoint.
+
 Separately, `OPENRUNG_FOUNDATION_TOKEN` (optional) authorizes registrations
 that claim `node_class: foundation`, marking relays the foundation operates
 itself apart from community volunteers in the signed relay list. It works with
@@ -181,18 +204,95 @@ revocation lever. The user tables live in the relay database
 (`OPENRUNG_RELAY_STORE=postgres`); the memory store also supports them but
 forgets every user on restart.
 
-Relays that register with the `access_leases` capability (standalone relay
-0.3.0 and later, and the volunteer desktop app on the same engine, in direct
+Relays that register with the `lease_sync` capability (standalone relay
+0.9.0 and later, and the volunteer desktop app on the same engine, in direct
 mode with credential rotation) synchronise broker-issued per-client
-credentials through `GET /api/v1/relays/{id}/leases` and its `ack`
-endpoint; see `docs/api.md`. Those routes need no extra configuration — they
-authenticate with each registration's lease token — and `GET
-/admin/api/leases/{id}` resolves a relay-log label to its user once
+credentials through one long poll, `GET /api/v1/relays/{id}/leases`, whose
+cursor doubles as the acknowledgement; see `docs/api.md`. That route needs no
+extra configuration — it authenticates with each registration's lease token —
+and `GET /admin/api/leases/{id}` resolves a relay-log label to its user once
 `OPENRUNG_API_TOKEN` is set. `OPENRUNG_ACCESS_LEASE_TTL`,
 `OPENRUNG_MAX_LEASES_PER_USER` and `OPENRUNG_MAX_LEASES_PER_RELAY` tune the
-lease lifetime and caps. Deploy the broker before updating relays: the
-capability is recorded at registration, and a relay only starts its syncer
-when the broker echoes it.
+lease lifetime and caps.
+
+### Lease sync upgrade and rollback
+
+Broker 0.20.0 speaks one lease sync protocol, `lease_sync` version 2 (relay
+0.9.0 and later). It does not serve the retired first protocol (the
+`access_leases` flag of relays 0.3.0 to 0.8.x, with a whole-set poll and a
+separate acknowledgement). Supporting both was a deliberate non-goal. That
+has these operational consequences:
+
+- **Per-client credentials pause across the fleet during the rollout.** At
+  its first start, 0.20.0 clears the lease token of every identity-bearing
+  direct registration. Each such relay's next heartbeat fails, so it
+  registers again and negotiates the capability. A relay on 0.8.x or earlier
+  comes back without it and removes the leases it installed; one already on
+  0.9.0 gets `lease_sync`. Until relays run 0.9.0, no relay is lease-capable:
+  `POST /api/v1/access` hands out none, and clients connect through the
+  public relay list and the relays' shared credentials.
+- **A relay that is never updated stays without per-client credentials** for
+  as long as it runs a version before 0.9.0. That includes volunteer relays
+  and volunteer desktop builds on the older engine. It keeps serving the
+  shared credential.
+- **Disabling a user still works** throughout: no relay holds a lease that
+  the broker can no longer revoke.
+
+Two broker versions on either side of this change must never serve one
+database at the same time. Stop one before starting the other, in every
+direction.
+
+**Lease sync assumes one broker process per database.** The `instance` value
+in lease answers is minted when a broker process starts and is kept only in
+its memory. Relays send it back with their cursor, and a broker refuses a
+cursor that another process handed out. So:
+
+- Every broker restart makes each lease-capable relay take one full snapshot,
+  because its cursor names the previous process.
+- If two or more broker processes serve relay lease polls (behind a load
+  balancer, or blue-green with both live), a relay's cursor is refused
+  whenever its poll lands on a process other than the one that answered it.
+  The poll then falls back to a full snapshot each time, which loses the
+  saving of deltas. The acknowledgement that cursor carries is not recorded
+  until the relay polls the same process again.
+
+Before running several processes, two things would have to change. First,
+the processes would need to share one instance value that still changes
+whenever the database is restored, for example a value stored in the
+database and rotated on restore, or one supplied by configuration. Second,
+the in-process wakeups (`leaseNotifier` in `internal/broker/leases.go`) would
+need to reach every process. Today a lease change committed by one process
+wakes only the polls held by that process; a poll held by another answers
+only when its 20 s hold ends. Likewise, an acknowledgement recorded by one
+process wakes only the access requests waiting in that process; a request
+waiting in another sees it only when its wait runs out.
+
+> **Upgrade to 0.20.0.** Deploy the broker first, then update relays to
+> 0.9.0. A relay registers again when it restarts on the new version and
+> negotiates `lease_sync`. Its first poll takes a snapshot, and leases flow
+> once it acknowledges it. No manual database step is needed.
+>
+> **Roll back to 0.19.x.** Stop 0.20.x, then start 0.19.x. On its start
+> 0.19.x re-creates `lease_capable`, which is false for every registration,
+> so it hands out no leases until relays register with it declaring
+> `access_leases`. Relays on 0.9.0 notice the old protocol on their next poll
+> answer, within one poll hold. They apply none of it, remove every installed
+> lease, register again without the capability and serve the shared
+> credential. To restore per-client credentials under 0.19.x, roll the relays
+> back to 0.8.x too: each re-registers with `access_leases` when it restarts.
+> Leases already issued stay in the database, which 0.19.x reads unchanged.
+>
+> **Re-upgrade after a rollback.** Stop 0.19.x, then start 0.20.x again.
+> Finding `lease_capable` re-created tells it that an older broker has run,
+> so no capability recorded since can be trusted. A re-registration through
+> 0.19.x keeps a stale `lease_sync`, and a fresh registration through it
+> records none for a relay that speaks it. So 0.20.x resets every
+> identity-bearing direct registration, clearing the lease token and zeroing
+> `lease_sync`. Every such relay fails its next heartbeat and registers
+> again: 0.9.0 relays get `lease_sync` back and start from a snapshot, while
+> 0.8.x relays come back without the capability and remove their leases.
+> Identityless and hub-published registrations are untouched, and a restart
+> with no rollback in between resets nothing.
 
 ### Datacenter source classification
 
@@ -325,16 +425,47 @@ automatically) instead of the JSONL file. It uses
 needs no extra configuration; the broker refuses to start if neither is set.
 In postgres mode the admin dashboard aggregates in SQL, bounded by the selected
 time window, so dashboard cost and broker memory stay flat as event history
-grows. Event partitions are dropped after 7 days. The dashboard rollup the
-24-hour and longer windows read (`telemetry_sessions`, one row per session, and
-`telemetry_event_counts`, hourly counts) is kept for 31 days so the 14- and
-31-day windows have history; the hourly prune blanks the client IP fields, city,
+grows. Event partitions are dropped after 7 days. The dashboard rollup
+(`telemetry_sessions`, one row per session, and `telemetry_event_counts`,
+hourly counts) is kept for 31 days so the 14- and 31-day windows have history;
+the hourly prune blanks the client IP fields, city,
 ISP, organization, and ASN on rollup sessions older than 7 days, so IP-level
 data is never kept longer than the raw events. A broker older than 0.9.3 prunes
 the rollup back to 7 days on its next maintenance pass, and the extra rows are
 harmless to it. Brokers 0.9.3 through 0.15.0 create a BRIN index on
 `telemetry_sessions.last_seen_at` at startup; later versions drop it, so
-rolling back to one of them only brings the index back. High-volume `application_connection` events
+rolling back to one of them only brings the index back.
+
+What each table holds, and for how long:
+
+| Table | Holds | Kept |
+| --- | --- | --- |
+| `telemetry_events` | One row per event, except heartbeats and `application_connection` | 7 days |
+| `telemetry_sessions` | One row per session: its latest state, including everything heartbeats report | 31 days (IP-level fields 7 days) |
+| `telemetry_event_counts` | Hourly counts per event kind and relay, heartbeats included | 31 days |
+| `telemetry_app_counts` | Hourly connection counts per application | 7 days |
+
+From 0.19.0, `session_heartbeat` events are not stored as rows. Each one
+updates its session's row (latest receipt, durations, traffic counters and
+attributes) and its relay's hourly counts, and is then dropped, so the
+heartbeat-by-heartbeat history of a session is not kept and the session row is
+the only record of it. Heartbeat rows written by earlier versions age out with
+their partitions. The 24-hour and longer dashboard windows read the rollup
+alone. The 1-hour window takes its sessions from `telemetry_sessions`, since
+only that table knows which are still running, and counts connection events
+from `telemetry_events`.
+
+To find recent sessions without reading the whole table, 0.19.0 adds a
+`last_seen_hour` column to `telemetry_sessions` and an index on it. The first
+start builds the index without blocking writes, and every start fills the
+column in on recently seen sessions that lack it; both run in the background
+and are logged. Rolling back to an earlier version is safe: it ignores the
+column, stores heartbeats as rows again, and the next start of 0.19.0 or later
+repairs the sessions written meanwhile. During such a rollback the 1-hour
+window and the status log undercount running sessions until an hour of
+heartbeat rows has built up again.
+
+High-volume `application_connection` events
 are not stored as rows in either store: ingestion folds them into an hourly
 per-application count (`telemetry_app_counts` in postgres mode), summing the
 bounded optional `measurements.connection_count` used by aggregating clients
@@ -554,7 +685,8 @@ docker inspect openrung-broker \
 
 | Variable                             | Required | Default                             | Purpose                                                        |
 | ------------------------------------ | -------- | ----------------------------------- | -------------------------------------------------------------- |
-| `OPENRUNG_VOLUNTEER_TOKEN`           | yes\*    | —                                   | Shared registration token (must match hubs/relay runtimes)     |
+| `OPENRUNG_VOLUNTEER_TOKEN`           | yes\*    | —                                   | Direct relay registration token. Also used by hubs when the list below is empty. |
+| `OPENRUNG_HUB_REGISTRATIONS` | no | — | Comma-separated `host:start-end=token` entries for tunnel registration and heartbeats |
 | `OPENRUNG_ALLOW_ANONYMOUS_REGISTRATION` | yes\* | —                                   | Set `true` to run open when no token is set (\*one of these)   |
 | `OPENRUNG_FOUNDATION_TOKEN`          | no       | —                                   | Privileged token for `node_class=foundation` registrations; must differ from the volunteer token |
 | `OPENRUNG_RELAY_SIGNING_KEY`         | yes      | —                                   | Std-base64 32-byte Ed25519 seed; signs every relay-list response |
