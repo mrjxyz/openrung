@@ -459,11 +459,12 @@ To find recent sessions without reading the whole table, 0.19.0 adds a
 `last_seen_hour` column to `telemetry_sessions` and an index on it. The first
 start builds the index without blocking writes, and every start fills the
 column in on recently seen sessions that lack it; both run in the background
-and are logged. Rolling back to an earlier version is safe: it ignores the
-column, stores heartbeats as rows again, and the next start of 0.19.0 or later
-repairs the sessions written meanwhile. During such a rollback the 1-hour
-window and the status log undercount running sessions until an hour of
-heartbeat rows has built up again.
+and are logged. From 0.21.2 the 24-hour window finds its sessions this way too;
+the longer windows still read the whole table. Rolling back to an earlier
+version is safe: it ignores the column, stores heartbeats as rows again, and
+the next start of 0.19.0 or later repairs the sessions written meanwhile.
+During such a rollback the 1-hour window and the status log undercount running
+sessions until an hour of heartbeat rows has built up again.
 
 High-volume `application_connection` events
 are not stored as rows in either store: ingestion folds them into an hourly
@@ -701,7 +702,7 @@ docker inspect openrung-broker \
 | `OPENRUNG_ENROLLMENT_EXEMPT_CIDRS`   | no       | none                                | Source CIDRs never refused as datacenter sources               |
 | `OPENRUNG_ACCESS_LEASE_TTL`          | no       | `1h`                                | Lifetime of a per-client relay credential (access lease) without renewal (`1m`–`24h`) |
 | `OPENRUNG_MAX_LEASES_PER_USER`       | no       | `10`                                | Live access leases one user may hold across the fleet; the least recently renewed are revoked at the cap |
-| `OPENRUNG_MAX_LEASES_PER_RELAY`      | no       | `2000`                              | Live access leases one relay may hold; a relay at the cap is skipped by issuance |
+| `OPENRUNG_MAX_LEASES_PER_RELAY`      | no       | `4000`                              | Live access leases one relay may hold, a fifth of them kept for requests that name the relay or its country; a relay without room is replaced by the next-ranked one |
 | `OPENRUNG_DASHBOARD_TOKEN`           | no       | —                                   | Enables the protected `/admin/dashboard` dashboard             |
 | `OPENRUNG_API_TOKEN`                 | no       | —                                   | Enables `/admin/api/relays/inventory` and the ranking-weight endpoints; must differ from every other credential |
 | `OPENRUNG_ADDR`                      | no       | `:8080`                             | HTTP listen address                                            |
