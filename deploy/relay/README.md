@@ -214,8 +214,9 @@ the public IPv4 address, mints a stable `OPENRUNG_IDENTITY_SEED` once, and
 verifies the relay registers before declaring success. The first run also
 names the relay with a generated adjective-noun name in the fleet style (the
 name is public in the relay directory); to choose your own, pass
-`OPENRUNG_LABEL` in the one-line command as shown below (letters, digits,
-`.`, `_`, `-`; at most 63 characters — the relay's own label rules). The
+`OPENRUNG_LABEL` in the one-line command as shown below (English letters,
+digits, Chinese characters, `.`, `_`, `-`; at most 63 characters, with
+each Chinese character counting as two — the relay's own label rules). The
 only question is on the first run with a terminal attached: an optional contact
 email (`OPENRUNG_OPERATOR_CONTACT`), read from the terminal device because
 standard input is the script under `curl | sh`. Enter skips it, or accepts a
@@ -581,11 +582,13 @@ and the connection observer and exits cleanly.
 ## Updating Xray-core
 
 The Xray version is pinned via the `XRAY_VERSION` build arg (default in the
-Dockerfile and `docker-compose.yml`). To bump it, change the version in both
-places and rebuild:
+Dockerfile and `docker-compose.yml`). The relay needs v26.7.28 or newer and does
+not start an older one. Releases differ in which Reality clients they admit, so
+check that the released apps still connect. To bump it, change the version in
+both places and rebuild:
 
 ```sh
-docker compose build --build-arg XRAY_VERSION=v26.3.27
+docker compose build --build-arg XRAY_VERSION=v26.7.28
 ```
 
 The build downloads the matching release and verifies it against the release's

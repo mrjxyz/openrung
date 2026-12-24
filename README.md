@@ -125,8 +125,9 @@ IP, mints a stable relay identity and a public adjective-noun relay name,
 registers with the public OpenRung broker, and confirms the relay is actually
 serving before it declares success. No account or token is needed.
 
-To choose the public relay name on the first run (letters, digits, `.`, `_`,
-and `-`; at most 63 characters), pass `OPENRUNG_LABEL` through `sudo`:
+To choose the public relay name on the first run (English letters, digits,
+Chinese characters, `.`, `_`, and `-`; at most 63 characters, with each Chinese
+character counting as two), pass `OPENRUNG_LABEL` through `sudo`:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/openrung/openrung/main/deploy/relay/volunteer-up.sh | sudo env OPENRUNG_LABEL=my-relay sh
@@ -198,8 +199,8 @@ development and self-hosting. Volunteers don't need any of it — volunteer
 relays register with the public OpenRung broker automatically.
 
 You need Go 1.25+. Running a relay also requires an
-[Xray-core](https://github.com/XTLS/Xray-core) binary that supports
-`xray x25519` and `xray run -config`. The terminal client and the desktop app
+[Xray-core](https://github.com/XTLS/Xray-core) binary, v26.7.28 or newer (the
+relay does not start an older one). The terminal client and the desktop app
 bundle their own sing-box engine — no separate install; build them with
 `-tags with_utls,with_external_windivert` (as the Makefile, the desktop
 packaging scripts, and the release workflows do: uTLS to dial Reality relays,

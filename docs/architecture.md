@@ -66,13 +66,15 @@ The CLI produces an Xray server config with:
 - Vision flow: `xtls-rprx-vision`.
 - Freedom outbound, meaning the relay is the direct exit.
 - An egress guard: routing rules send any client connection aimed at the
-  relay host's own loopback, the unspecified addresses, or private,
-  link-local and CGNAT ranges to a blackhole outbound (domain destinations
-  are resolved first so the rule sees the address that would be dialed), and
-  refuse the management port below on every address by number. A public
-  relay's clients have no legitimate business on its host or its network,
-  and the port rule is what keeps xray's management API off the data plane
-  regardless of name resolution.
+  relay host's own loopback, the unspecified addresses, private, link-local
+  and CGNAT ranges, cloud metadata addresses, or multicast and reserved
+  ranges to a blackhole outbound (domain destinations are resolved first so
+  the rule sees the address that would be dialed), and refuse the management
+  port below on every address by number. The freedom outbound checks the same
+  list for the address it dials (it looks names up itself, IPv4 first) and
+  for each UDP packet. A public relay's clients have no legitimate business
+  on its host or its network, and the port rule is what keeps xray's
+  management API off the data plane regardless of name resolution.
 - A peer-to-peer block: BitTorrent, recognised by its sniffed handshake on any
   port, connections to the default BitTorrent peer and tracker ports and
   Xunlei's peer ports, and connections to Xunlei's service domains all go to
@@ -422,6 +424,12 @@ pool so a normal-SNI request cannot reuse a shared-edge-only connection. An
 active censor can still force this fallback by making the stronger attempts
 fail, but a merely slow response cannot trigger the authentication downgrade.
 
+Telemetry uploads have a front of their own
+(`brokerapi.TelemetryFrontURL`), a second Azure Front Door endpoint that serves
+only the telemetry route. It is never a discovery candidate, and it is used only
+with normal SNI and exact hostname verification. `connectcore` tries it first
+and falls back to the discovery winner; see the client policy engine below.
+
 Phasing adds latency before the no-SNI retry. With three blackholed first-phase
 attempts and a full relay-list timeout for each, that retry starts after roughly
 one timeout plus two staggers. Azure with normal SNI has already been attempted
@@ -475,6 +483,17 @@ decoded into the exported relay schema), `proxyconfig` (the stable local
 proxy endpoint and shell integration), and `contract` (the embedded cross-repo
 contract vectors and their Go loaders — the JSON files under
 `connectcore/contract/vectors/` are what the mobile repository vendors).
+
+Every telemetry upload goes to the dedicated telemetry front first, with a
+5-second limit, and to the front that discovery chose when that fails. After
+such a failure the engine leaves the dedicated front out for 30 minutes, also
+across reconnects. It is not left out when neither front reached the broker, or
+when both refused the same batch. A 429 is the broker's own answer and is not
+sent again. A refusal makes the queue discard a batch only when it comes from
+the discovery front. A session's last upload uses the dedicated front only if
+it already delivered a batch in that session, for at most 40% of the time that
+upload has. The dedicated front is not used with a custom broker, or on a
+connection whose discovery succeeded only through Azure's no-SNI retry.
 
 The module deliberately does not own platform authority or heavyweight
 transports. Everything platform-specific reaches the engine through narrow

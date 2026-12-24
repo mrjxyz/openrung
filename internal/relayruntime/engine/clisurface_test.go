@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -279,6 +280,35 @@ func TestConfigPathOverridesConfigDir(t *testing.T) {
 	}
 }
 
+// An xray that is too old to apply the rendered config is not run with it.
+func TestStartXrayRefusesAnOldXray(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fake xray requires a POSIX shell")
+	}
+	dir := t.TempDir()
+	fakeXray := filepath.Join(dir, "xray")
+	script := "#!/bin/sh\necho \"$1\" >> \"$0.calls\"\necho 'Xray 1.8.0 (Xray, Penetrates Everything.)'\n"
+	if err := os.WriteFile(fakeXray, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake xray: %v", err)
+	}
+	eng := New(Config{
+		BrokerURL:  "http://127.0.0.1:1",
+		Mode:       ModeDirect,
+		ListenPort: freePort(t),
+		Identity:   testIdentity,
+		XrayPath:   fakeXray,
+		ConfigDir:  dir,
+	}, Events{})
+
+	_, _, err := eng.startXray(context.Background(), eng.currentConfig(), testIdentity, "127.0.0.1", 1080, 0, true, false)
+	if err == nil || !strings.Contains(err.Error(), "too old") {
+		t.Fatalf("startXray error = %v, want the old xray refused", err)
+	}
+	if calls, err := os.ReadFile(fakeXray + ".calls"); err != nil || string(calls) != "version\n" {
+		t.Fatalf("xray was called with %q (%v), want its version asked only", calls, err)
+	}
+}
+
 // A WSS relay's xray owns the public port, so its listen host must be one the
 // colocated sidecar's 127.0.0.1:443 dial actually reaches, and both ports must
 // be 443.
@@ -315,7 +345,7 @@ func TestWSSListenHostAndPublicPortGates(t *testing.T) {
 func TestValidateRejectsUnusableFlagValuesAtStart(t *testing.T) {
 	for name, mutate := range map[string]func(*Config){
 		"label charset": func(c *Config) { c.Label = "not a label" },
-		"label length":  func(c *Config) { c.Label = strings.Repeat("a", relay.MaxLabelLength+1) },
+		"label length":  func(c *Config) { c.Label = strings.Repeat("a", relay.MaxLabelWidth+1) },
 		"public port":   func(c *Config) { c.PublicPort = 70000 },
 	} {
 		t.Run(name, func(t *testing.T) {
